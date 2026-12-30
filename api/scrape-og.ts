@@ -1,10 +1,56 @@
 /**
  * Vercel Serverless Function: /api/scrape-og
- * Provides high-speed server-side metadata and webpage image extraction
- * with browser headers, cookie support for gallery sites, and CORS headers.
+ * Provides server-side metadata and webpage image extraction with
+ * nhentai v2, DLsite CDN covers, Pixiv Ajax, X oEmbed, browser headers,
+ * strict URL/IP validation, and CORS headers.
  */
 import dns from 'node:dns/promises';
 import net from 'node:net';
+
+const ALLOWED_TWITTER_HOSTS = new Set([
+  'x.com',
+  'www.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+]);
+
+const MSHOTS_BLOCKED_DOMAINS = [
+  'nhentai.net',
+  'dlsite.com',
+  'dlsite.jp',
+  'e-hentai.org',
+  'exhentai.org',
+  'kanav.ad',
+  'hanime1.me',
+  'neko-hentai.net',
+  'rule34video.com',
+  'pengi.co',
+  'civitai.com',
+  'ntrnaja.com',
+  'pixiv.net',
+  'fantia.jp',
+  'fanbox.cc',
+  'ci-en.jp',
+  'ci-en.dlsite.com',
+  'dmm.co.jp',
+  'fanza.co.jp',
+  'hentaithai.net',
+];
+
+const KNOWN_HTTPS_HOSTS = [
+  'dlsite.com',
+  'dlsite.jp',
+  'pximg.net',
+  'pixiv.net',
+  'twimg.com',
+  'ehgt.org',
+  'nhentai.net',
+  'rule34video.com',
+  'fantia.jp',
+  'patreon.com',
+  'ci-en.jp',
+];
 
 function safeDecode(raw: string): string {
   try {
@@ -12,6 +58,61 @@ function safeDecode(raw: string): string {
   } catch {
     return raw.trim();
   }
+}
+
+function isMshotsBlockedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^www\./, '');
+  return MSHOTS_BLOCKED_DOMAINS.some((d) => h === d || h.endsWith(`.${d}`));
+}
+
+function isGenericDlsitePlaceholder(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('logo_dlsite') ||
+    lower.includes('summary_large_image') ||
+    lower.includes('/images/common/')
+  );
+}
+
+function upgradeToHttpsIfKnown(url: string): string {
+  if (!url.startsWith('http://')) return url;
+  try {
+    const parsed = new URL(url);
+    const h = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (KNOWN_HTTPS_HOSTS.some((d) => h === d || h.endsWith(`.${d}`))) {
+      parsed.protocol = 'https:';
+      return parsed.toString();
+    }
+    return url;
+  } catch {
+    return url;
+  }
+}
+
+function getDlsiteCoverCandidates(rawUrl: string): string[] {
+  const match = rawUrl.match(/dlsite\.com\/[^?#]*\/(RJ|BJ|VJ)(\d{4,10})(?:\.html|\/|\?|$)/i)
+    || rawUrl.match(/product_id\/(RJ|BJ|VJ)(\d{4,10})/i);
+  if (!match) return [];
+
+  const prefix = match[1].toUpperCase() as 'RJ' | 'BJ' | 'VJ';
+  const digits = match[2];
+  const numeric = parseInt(digits, 10);
+  if (!Number.isFinite(numeric) || numeric <= 0) return [];
+
+  const padLen = digits.length <= 6 ? 6 : 8;
+  const productId = `${prefix}${String(numeric).padStart(padLen, '0')}`;
+  const bucket = `${prefix}${String(Math.ceil(numeric / 1000) * 1000).padStart(padLen, '0')}`;
+  const workType = prefix === 'BJ' ? 'books' : prefix === 'VJ' ? 'professional' : 'doujin';
+  const isAnnounce = /\/announce\//i.test(rawUrl);
+
+  const workJpg = `https://img.dlsite.jp/modpub/images2/work/${workType}/${bucket}/${productId}_img_main.jpg`;
+  const workWebp = `https://img.dlsite.jp/modpub/images2/work/${workType}/${bucket}/${productId}_img_main.webp`;
+  const anaJpg = `https://img.dlsite.jp/modpub/images2/ana/${workType}/${bucket}/${productId}_ana_img_main.jpg`;
+  const anaWebp = `https://img.dlsite.jp/modpub/images2/ana/${workType}/${bucket}/${productId}_ana_img_main.webp`;
+
+  return isAnnounce
+    ? [anaJpg, anaWebp, workJpg, workWebp]
+    : [workJpg, workWebp, anaJpg, anaWebp];
 }
 
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -76,7 +177,7 @@ function toSafeHttpUrl(raw: string, baseUrl?: string): string | null {
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
       return null;
     }
-    return resolved.toString();
+    return upgradeToHttpsIfKnown(resolved.toString());
   } catch {
     return null;
   }
@@ -112,12 +213,15 @@ export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  const targetUrl = req.query?.url || req.url?.split('url=')[1]?.split('&')[0];
+  const targetUrl = typeof req.query?.url === 'string'
+    ? req.query.url
+    : req.url?.split('url=')[1]?.split('&')[0];
   if (!targetUrl || typeof targetUrl !== 'string') {
     return res.status(400).json({ error: 'Missing url parameter' });
   }
@@ -128,13 +232,18 @@ export default async function handler(req: any, res: any) {
   try {
     parsedTarget = await assertSafePublicUrl(cleanUrl);
   } catch {
-    return res.status(400).json({ error: 'Invalid or disallowed url' });
+    return res.status(403).json({ error: 'Invalid or disallowed url' });
   }
 
   try {
     const hostname = parsedTarget.hostname.toLowerCase().replace(/^www\./, '');
+    const lowerHost = parsedTarget.hostname.toLowerCase();
     const pathname = parsedTarget.pathname;
     const lowerUrl = cleanUrl.toLowerCase();
+    const canUseMshots = !isMshotsBlockedHost(hostname);
+    const liveSnapshot = canUseMshots
+      ? `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`
+      : '';
 
     // 1. YouTube Shortcut
     const ytMatch = cleanUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
@@ -170,18 +279,162 @@ export default async function handler(req: any, res: any) {
     }
 
     if (lowerUrl.match(/\.(jpg|jpeg|png|gif|webp|svg|avif)(\?.*)?$/i)) {
+      const safeDirect = upgradeToHttpsIfKnown(cleanUrl);
       return res.status(200).json({
         title: pathname.split('/').pop() || 'Image File',
         description: 'Direct image archive',
-        image: cleanUrl,
-        candidateImages: [cleanUrl],
+        image: safeDirect,
+        candidateImages: [safeDirect],
         siteName: hostname,
         favicon: `${parsedTarget.origin}/favicon.ico`,
         mediaType: 'image',
       });
     }
 
-    // 3. E-Hentai / ExHentai Semantic Pre-check
+    // 3. nhentai API v2 Shortcut
+    if (hostname === 'nhentai.net' || hostname.endsWith('.nhentai.net')) {
+      const nhMatch = pathname.match(/\/g\/(\d+)/i);
+      if (nhMatch && nhMatch[1]) {
+        const galleryId = nhMatch[1];
+        try {
+          const nhCtrl = new AbortController();
+          const nhTimer = setTimeout(() => nhCtrl.abort(), 5000);
+          const nhRes = await fetch(`https://nhentai.net/api/v2/galleries/${galleryId}`, {
+            signal: nhCtrl.signal,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Accept': 'application/json',
+            },
+          });
+          clearTimeout(nhTimer);
+
+          if (nhRes.ok) {
+            const g: any = await nhRes.json();
+            const rawTitle =
+              g?.title?.english || g?.title?.pretty || g?.title?.japanese || `nhentai #${galleryId}`;
+            const coverPath = typeof g?.cover?.path === 'string' ? g.cover.path.replace(/^\/+/, '') : '';
+            const candidateImages: string[] = [];
+            if (coverPath) {
+              candidateImages.push(`https://t.nhentai.net/${coverPath}`);
+              const normalizedPath = coverPath.replace(/\.(webp|jpg|jpeg|png)\.\1$/i, '.$1');
+              candidateImages.push(`https://t3.nhentai.net/${normalizedPath}`);
+              if (normalizedPath !== coverPath) {
+                candidateImages.push(`https://t.nhentai.net/${normalizedPath}`);
+              }
+            } else if (g?.media_id) {
+              candidateImages.push(`https://t.nhentai.net/galleries/${g.media_id}/cover.webp`);
+              candidateImages.push(`https://t.nhentai.net/galleries/${g.media_id}/cover.jpg`);
+              candidateImages.push(`https://t3.nhentai.net/galleries/${g.media_id}/cover.jpg`);
+            }
+            const uniqueImgs = Array.from(new Set(candidateImages));
+            const tagList = Array.isArray(g?.tags)
+              ? g.tags.slice(0, 8).map((t: any) => t?.name).filter(Boolean)
+              : [];
+            const numPages = Number(g?.num_pages || 0);
+            const descParts: string[] = [];
+            if (numPages > 0) descParts.push(`${numPages} pages`);
+            if (tagList.length > 0) descParts.push(tagList.join(', '));
+
+            res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+            return res.status(200).json({
+              title: rawTitle,
+              description: descParts.join(' • ') || `nhentai gallery #${galleryId}`,
+              image: uniqueImgs[0] || '',
+              candidateImages: uniqueImgs,
+              siteName: 'nhentai',
+              favicon: 'https://www.google.com/s2/favicons?domain=nhentai.net&sz=64',
+              mediaType: 'web',
+            });
+          }
+        } catch {}
+      }
+    }
+
+    // 4. Pixiv Artwork Shortcut
+    if (hostname === 'pixiv.net' || hostname.endsWith('.pixiv.net')) {
+      const pixivMatch = cleanUrl.match(/artworks\/(\d+)/i) || cleanUrl.match(/[?&]illust_id=(\d+)/i);
+      if (pixivMatch && pixivMatch[1]) {
+        const illustId = pixivMatch[1];
+        const decorateUrl = `https://embed.pixiv.net/decorate.php?illust_id=${illustId}`;
+        try {
+          const pixivRes = await fetch(`https://www.pixiv.net/ajax/illust/${illustId}`, {
+            headers: {
+              'Referer': `https://www.pixiv.net/artworks/${illustId}`,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Accept': 'application/json',
+            },
+          });
+          if (pixivRes.ok) {
+            const data: any = await pixivRes.json();
+            const b = data?.body;
+            if (b) {
+              const regularImg = b.urls?.regular
+                ? `/api/pixiv-image?url=${encodeURIComponent(b.urls.regular)}`
+                : decorateUrl;
+              const pageCount = Math.min(Math.max(Number(b.pageCount) || 1, 1), 10);
+              const candidateImages: string[] = [];
+              for (let i = 0; i < pageCount; i++) {
+                const pUrl = b.urls?.regular?.replace('_p0_', `_p${i}_`);
+                if (pUrl) candidateImages.push(`/api/pixiv-image?url=${encodeURIComponent(pUrl)}`);
+              }
+              if (!candidateImages.includes(decorateUrl)) candidateImages.push(decorateUrl);
+
+              return res.status(200).json({
+                title: `${b.title} - ${b.userName}`,
+                description: `Pixiv illustration by ${b.userName} (${Number(b.pageCount) || 1} page${(Number(b.pageCount) || 1) > 1 ? 's' : ''})`,
+                image: regularImg,
+                candidateImages,
+                siteName: `Pixiv (${b.userName})`,
+                favicon: 'https://www.pixiv.net/favicon.ico',
+                mediaType: 'image',
+              });
+            }
+          }
+        } catch {}
+
+        return res.status(200).json({
+          title: `Pixiv Artwork #${illustId}`,
+          description: 'Pixiv illustration',
+          image: decorateUrl,
+          candidateImages: [decorateUrl],
+          siteName: 'Pixiv',
+          favicon: 'https://www.pixiv.net/favicon.ico',
+          mediaType: 'image',
+        });
+      }
+    }
+
+    // 5. Twitter / X Status Shortcut
+    if (ALLOWED_TWITTER_HOSTS.has(lowerHost) && cleanUrl.includes('/status/')) {
+      try {
+        const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(cleanUrl)}&theme=dark&omit_script=true`;
+        const oembedRes = await fetch(oembedApi, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept': 'application/json',
+          },
+        });
+        if (oembedRes.ok) {
+          const oData: any = await oembedRes.json();
+          return res.status(200).json({
+            title: `Post by @${oData.author_name || 'user'} on X`,
+            description: oData.html
+              ? oData.html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 200).trim()
+              : 'Live interactive post on X',
+            image: liveSnapshot,
+            candidateImages: liveSnapshot ? [liveSnapshot] : [],
+            siteName: 'X (Twitter)',
+            favicon: 'https://abs.twimg.com/favicons/twitter.3.ico',
+            mediaType: 'web',
+          });
+        }
+      } catch {}
+    }
+
+    // 6. DLsite cover candidates (computed directly from RJ/BJ/VJ product ID)
+    const dlsiteCovers = hostname.includes('dlsite.com') ? getDlsiteCoverCandidates(cleanUrl) : [];
+
+    // 7. E-Hentai / ExHentai cookies
     let customCookies = '';
     if (
       hostname === 'e-hentai.org' ||
@@ -192,7 +445,7 @@ export default async function handler(req: any, res: any) {
       customCookies = 'nw=1';
     }
 
-    // 4. Fetch External Webpage with Realistic Browser Headers & SSRF-safe redirects
+    // 8. Fetch External Webpage with Realistic Browser Headers & safe redirects
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4500);
 
@@ -219,8 +472,6 @@ export default async function handler(req: any, res: any) {
       clearTimeout(timeout);
     }
 
-    const liveSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`;
-
     if (html) {
       const getMeta = (names: string[]): string | null => {
         for (const n of names) {
@@ -245,12 +496,21 @@ export default async function handler(req: any, res: any) {
 
       const candidateImages: string[] = [];
       const seen = new Set<string>();
+      const pushCandidate = (u?: string | null) => {
+        if (!u || seen.has(u)) return;
+        seen.add(u);
+        candidateImages.push(u);
+      };
+
+      // Prioritize real DLsite product covers ahead of generic logo/summary images
+      if (dlsiteCovers.length > 0) {
+        dlsiteCovers.forEach(pushCandidate);
+      }
 
       if (ogImageRaw) {
         const safeOgImage = toSafeHttpUrl(ogImageRaw, cleanUrl);
-        if (safeOgImage) {
-          candidateImages.push(safeOgImage);
-          seen.add(safeOgImage);
+        if (safeOgImage && !(dlsiteCovers.length > 0 && isGenericDlsitePlaceholder(safeOgImage))) {
+          pushCandidate(safeOgImage);
         }
       }
 
@@ -266,20 +526,19 @@ export default async function handler(req: any, res: any) {
             !raw.includes('pixel') &&
             !raw.includes('1x1') &&
             !raw.includes('favicon') &&
-            !raw.startsWith('data:')
+            !raw.startsWith('data:') &&
+            !(dlsiteCovers.length > 0 && isGenericDlsitePlaceholder(raw))
           ) {
             const full = toSafeHttpUrl(raw, cleanUrl);
-            if (full && !seen.has(full)) {
-              seen.add(full);
-              candidateImages.push(full);
-            }
+            if (full) pushCandidate(full);
           }
         }
       }
 
-      const chosenImage = candidateImages.length > 0 ? candidateImages[0] : liveSnapshot;
-      if (!candidateImages.includes(liveSnapshot)) {
-        candidateImages.push(liveSnapshot);
+      if (liveSnapshot && candidateImages.length === 0) {
+        pushCandidate(liveSnapshot);
+      } else if (liveSnapshot) {
+        pushCandidate(liveSnapshot);
       }
 
       const siteName = getMeta(['og:site_name', 'application-name', 'publisher']) || hostname;
@@ -288,7 +547,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         title: title || hostname,
         description,
-        image: chosenImage,
+        image: candidateImages[0] || '',
         candidateImages,
         siteName,
         favicon,
@@ -296,21 +555,26 @@ export default async function handler(req: any, res: any) {
       });
     }
 
+    // Fallback when target HTML couldn't be fetched: still return real DLsite covers!
+    const fallbackImages = dlsiteCovers.length > 0
+      ? dlsiteCovers
+      : (liveSnapshot ? [liveSnapshot] : []);
+
     return res.status(200).json({
       title: hostname,
       description: 'Archived vault bookmark',
-      image: liveSnapshot,
-      candidateImages: [liveSnapshot],
+      image: fallbackImages[0] || '',
+      candidateImages: fallbackImages,
       siteName: hostname,
       favicon: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname)}&sz=64`,
       mediaType: 'web',
-      fallback: true,
+      fallback: dlsiteCovers.length === 0,
     });
   } catch {
     return res.status(200).json({
       title: 'Vault Link',
       description: '',
-      image: `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`,
+      image: '',
       candidateImages: [],
       mediaType: 'web',
       fallback: true,

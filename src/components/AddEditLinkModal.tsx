@@ -28,6 +28,12 @@ import { scrapePageMetadata } from '../utils/webImageScraper';
 import { decodeHtmlEntities } from '../utils/text';
 import { checkRequiresJapanVpn } from '../utils/vpnDetector';
 import { classifyItemCategory } from '../utils/aiCategoryClassifier';
+import {
+  getCardThumbnailCandidates,
+  isMshotsBlockedDomain,
+  isMshotsUrl,
+  isGenericDlsitePlaceholder,
+} from '../utils/mediaProxy';
 
 interface AddEditLinkModalProps {
   initialItem?: MediaItem | null;
@@ -280,20 +286,28 @@ export const AddEditLinkModal: React.FC<AddEditLinkModalProps> = ({
         setMediaType(scraped.mediaType);
       }
 
-      // Collect all candidate images discovered on the page
-      const pageImages = Array.from(new Set([
+      // Collect all candidate images discovered on the page, filtering out blocked mshots / generic DLsite logos
+      const smartCandidates = getCardThumbnailCandidates(cleanUrl, scraped.image);
+      const rawPageImages = Array.from(new Set([
         ...(scraped.candidateImages || []),
         ...(scraped.image ? [scraped.image] : []),
+        smartCandidates.primary,
+        ...smartCandidates.fallbacks,
         sem.fallbackImage,
-      ])).filter(Boolean);
+      ])).filter((u): u is string => {
+        if (!u) return false;
+        if (isMshotsUrl(u) && isMshotsBlockedDomain(cleanUrl)) return false;
+        if (cleanUrl.includes('dlsite.com') && isGenericDlsitePlaceholder(u)) return false;
+        return true;
+      });
 
-      setDiscoveredImages(pageImages);
+      setDiscoveredImages(rawPageImages);
 
-      // Set thumbnail: prefer scraped image, or first candidate, or live snapshot
-      if (scraped.image) {
+      // Set thumbnail: prefer best valid scraped/resolved image
+      if (rawPageImages.length > 0) {
+        setThumbnailUrl(rawPageImages[0]);
+      } else if (scraped.image) {
         setThumbnailUrl(scraped.image);
-      } else if (pageImages.length > 0) {
-        setThumbnailUrl(pageImages[0]);
       } else {
         setThumbnailUrl(sem.fallbackImage);
       }
@@ -356,34 +370,46 @@ export const AddEditLinkModal: React.FC<AddEditLinkModalProps> = ({
     }
   };
 
-  // Quick Action: Take Live Web Snapshot of the current URL
+  // Quick Action: Take Live Web Snapshot of the current URL (skip 403 mshots for blocked domains)
   const handleTakeLiveSnapshot = () => {
     if (!url || !url.trim().startsWith('http')) return;
     setIsCapturingSnapshot(true);
-    const snapUrl = `https://s0.wp.com/mshots/v1/${encodeURIComponent(url.trim())}?w=800&h=450`;
+    const cleanUrl = url.trim();
+    if (isMshotsBlockedDomain(cleanUrl)) {
+      const smart = getCardThumbnailCandidates(cleanUrl, '');
+      const fallbackList = [smart.primary, ...smart.fallbacks].filter(Boolean);
+      if (fallbackList.length > 0) {
+        setThumbnailUrl(fallbackList[0]);
+        setDiscoveredImages((prev) => Array.from(new Set([...fallbackList, ...prev])));
+      } else {
+        setScrapeError('เว็บนี้บล็อกการจับภาพหน้าเว็บอัตโนมัติ กรุณากด "กรอกอัตโนมัติ" หรือวางลิงก์รูปภาพโดยตรง');
+      }
+      setTimeout(() => setIsCapturingSnapshot(false), 500);
+      return;
+    }
+    const snapUrl = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`;
     setThumbnailUrl(snapUrl);
     setDiscoveredImages((prev) => Array.from(new Set([snapUrl, ...prev])));
     setTimeout(() => setIsCapturingSnapshot(false), 800);
   };
 
   // Quick Action: Search Web Images matching title/keywords
-  const handleSearchWebImages = (keywordOverride?: string) => {
-    const q = (keywordOverride || imageSearchKeyword || title || getDomainFromUrl(url)).trim();
-    if (!q) return;
-
+  const handleSearchWebImages = (_keywordOverride?: string) => {
+    const cleanUrl = url.trim();
     setIsSearchingImages(true);
-    const encoded = encodeURIComponent(q);
-    // Generate high-resolution content matching image candidates
+    const smart = cleanUrl ? getCardThumbnailCandidates(cleanUrl, '') : { primary: '', fallbacks: [] };
+    const allowSnap = Boolean(cleanUrl && !isMshotsBlockedDomain(cleanUrl));
     const searchOptions = [
+      ...(smart.primary ? [smart.primary, ...smart.fallbacks] : []),
+      ...(allowSnap ? [`https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`] : []),
       `https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=800&q=80`,
-      `https://s0.wp.com/mshots/v1/${encodeURIComponent(url.trim())}?w=800&h=450`,
       `https://images.unsplash.com/photo-1579783902614-a3fb3927b675?auto=format&fit=crop&w=800&q=80`,
       `https://images.unsplash.com/photo-1541701494587-cb58502866ab?auto=format&fit=crop&w=800&q=80`,
       `https://images.unsplash.com/photo-1550745165-9bc0b252726f?auto=format&fit=crop&w=800&q=80`,
     ];
-
-    setDiscoveredImages((prev) => Array.from(new Set([...prev, ...searchOptions])));
-    setThumbnailUrl(searchOptions[1] || searchOptions[0]);
+    const unique = Array.from(new Set(searchOptions.filter(Boolean)));
+    setDiscoveredImages((prev) => Array.from(new Set([...unique, ...prev])));
+    setThumbnailUrl(unique[0] || '');
     setIsSearchingImages(false);
   };
 
@@ -772,16 +798,26 @@ export const AddEditLinkModal: React.FC<AddEditLinkModalProps> = ({
               <div className="relative w-full sm:w-28 h-20 shrink-0 rounded-xl overflow-hidden border border-white/15 bg-slate-950 flex items-center justify-center shadow-md">
                 {thumbnailUrl ? (
                   <img
+                    key={thumbnailUrl}
                     src={thumbnailUrl}
                     alt="Thumbnail preview"
                     className="w-full h-full object-cover"
                     referrerPolicy="no-referrer"
                     onError={(e) => {
                       const target = e.target as HTMLImageElement;
-                      if (!target.dataset.failed) {
+                      const current = target.getAttribute('src') || '';
+                      const nextFromList = discoveredImages.find((u) => u && u !== current && !(isMshotsUrl(u) && isMshotsBlockedDomain(url)));
+                      if (nextFromList && target.dataset.failed !== 'final') {
+                        target.dataset.failed = 'alt';
+                        target.src = nextFromList;
+                        return;
+                      }
+                      if (!target.dataset.failed && url && !isMshotsBlockedDomain(url)) {
                         target.dataset.failed = 'snapshot';
-                        target.src = `https://s0.wp.com/mshots/v1/${encodeURIComponent(url || 'https://google.com')}?w=800&h=450`;
-                      } else if (target.dataset.failed === 'snapshot') {
+                        target.src = `https://s0.wp.com/mshots/v1/${encodeURIComponent(url)}?w=800&h=450`;
+                        return;
+                      }
+                      if (target.dataset.failed !== 'final') {
                         target.dataset.failed = 'final';
                         target.src = 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=800&q=80';
                       }
@@ -839,7 +875,7 @@ export const AddEditLinkModal: React.FC<AddEditLinkModalProps> = ({
                     const isSelected = thumbnailUrl === imgSrc;
                     return (
                       <button
-                        key={idx}
+                        key={imgSrc}
                         type="button"
                         onClick={() => setThumbnailUrl(imgSrc)}
                         className={`relative shrink-0 w-20 h-14 rounded-lg overflow-hidden border transition-all ${
@@ -855,7 +891,9 @@ export const AddEditLinkModal: React.FC<AddEditLinkModalProps> = ({
                           className="w-full h-full object-cover" 
                           loading="lazy"
                           referrerPolicy="no-referrer"
-                          onError={(e) => { (e.target as HTMLElement).style.display = 'none'; }}
+                          onError={() => {
+                            setDiscoveredImages((prev) => prev.filter((u) => u !== imgSrc));
+                          }}
                         />
                         {isSelected && (
                           <div className="absolute top-1 right-1 w-4 h-4 rounded-full bg-cyan-500 text-black flex items-center justify-center shadow">

@@ -84,8 +84,8 @@ export function generateResponsiveSrcSet(
     return '';
   }
 
-  // Only generate srcset if the URL is from a CDN that actually supports dynamic resizing query parameters!
-  const isCdn = url.includes('images.unsplash.com') || url.includes('s0.wp.com/mshots/v1/');
+  // Only generate srcset if the URL is from a CDN that reliably supports dynamic resizing
+  const isCdn = url.includes('images.unsplash.com');
   if (!isCdn) {
     return '';
   }

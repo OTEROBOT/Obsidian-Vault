@@ -4,6 +4,8 @@
  * instantly from URL structure even when third-party servers block scraping.
  */
 
+import { getDlsiteCoverCandidates, isMshotsBlockedDomain } from './mediaProxy';
+
 export interface ParsedUrlMetadata {
   title: string;
   description: string;
@@ -61,8 +63,10 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
   const pathname = parsed.pathname;
   const searchParams = parsed.searchParams;
 
-  // Real-time webpage snapshot fallback from Automattic/WordPress MShots (fast, reliable, free CDN)
-  const webSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`;
+  // Real-time webpage snapshot fallback ONLY for domains not blocked by WordPress mshots
+  const webSnapshot = isMshotsBlockedDomain(cleanUrl)
+    ? ''
+    : `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`;
 
   // 1. YouTube
   const ytMatch = cleanUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
@@ -175,6 +179,22 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
     };
   }
 
+  // 3.5. DLsite Product Pages
+  if (hostname.includes('dlsite.com')) {
+    const dlsiteCovers = getDlsiteCoverCandidates(cleanUrl);
+    const idMatch = cleanUrl.match(/(RJ|BJ|VJ)(\d{4,10})/i);
+    const productId = idMatch ? `${idMatch[1].toUpperCase()}${idMatch[2]}` : '';
+    return {
+      title: productId ? `DLsite ${productId}` : 'DLsite',
+      description: productId ? `DLsite work archive (${productId})` : 'DLsite digital archive',
+      suggestedCategorySlug: 'dlsite',
+      suggestedTags: ['DLsite', 'VPN JP'],
+      fallbackImage: dlsiteCovers[0] || '',
+      mediaType: 'web',
+      siteName: 'DLsite',
+    };
+  }
+
   // 4. Pixiv / Fanbox / Kemono
   if (hostname.includes('pixiv.net')) {
     const artMatch = pathname.match(/\/artworks\/(\d+)/i);
@@ -184,8 +204,8 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
         description: 'Pixiv community illustration and artwork',
         suggestedCategorySlug: 'pixiv',
         suggestedTags: ['Pixiv', 'Illustration', 'Artwork'],
-        fallbackImage: webSnapshot,
-        mediaType: 'web',
+        fallbackImage: `https://embed.pixiv.net/decorate.php?illust_id=${artMatch[1]}`,
+        mediaType: 'image',
         siteName: 'Pixiv',
       };
     }

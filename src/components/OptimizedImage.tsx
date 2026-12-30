@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { getOptimizedImageUrl, generateResponsiveSrcSet } from '../utils/imageOptimizer';
 
 export interface OptimizedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
@@ -7,6 +7,7 @@ export interface OptimizedImageProps extends React.ImgHTMLAttributes<HTMLImageEl
   priority?: boolean;
   aspectRatio?: string;
   fallbackSrc?: string;
+  fallbackSrcs?: string[];
   containerClassName?: string;
   objectFit?: 'cover' | 'contain' | 'fill' | 'none';
   enableBlurUp?: boolean;
@@ -19,6 +20,7 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
   priority = false,
   aspectRatio,
   fallbackSrc,
+  fallbackSrcs,
   containerClassName = '',
   className = '',
   objectFit = 'cover',
@@ -28,59 +30,87 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
   onLoad,
   ...props
 }) => {
+  // Build a deduplicated, ordered list of image candidates so errors
+  // advance strictly forward and NEVER loop back to a failed URL.
+  const candidates = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (u?: string | null) => {
+      const clean = (u || '').trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      list.push(clean);
+    };
+    pushUnique(src);
+    if (Array.isArray(fallbackSrcs)) {
+      for (const fb of fallbackSrcs) pushUnique(fb);
+    }
+    pushUnique(fallbackSrc);
+    return list;
+  }, [src, fallbackSrc, fallbackSrcs]);
+
+  const candidatesKey = candidates.join('|');
+  const [attemptIndex, setAttemptIndex] = useState(0);
   const [isLoaded, setIsLoaded] = useState(false);
-  const [currentSrc, setCurrentSrc] = useState(src);
-  const [hasError, setHasError] = useState(false);
+  const [hasError, setHasError] = useState(candidates.length === 0);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
-  // Sync state when incoming src changes
+  // Reset attempt state whenever the candidate list changes
   useEffect(() => {
-    setCurrentSrc(src);
+    setAttemptIndex(0);
+    setHasError(candidates.length === 0);
     setIsLoaded(false);
-    setHasError(false);
-  }, [src]);
+  }, [candidatesKey, candidates.length]);
 
-  // Clean up any memory on unmount
+  const currentSrc = candidates[attemptIndex] || '';
+  const defaultOptimizedUrl = getOptimizedImageUrl(currentSrc, { width: priority ? 1200 : 800 });
+  const srcSet = generateResponsiveSrcSet(currentSrc, [400, 800, 1200]);
+
+  // Immediately mark cached images as loaded if the browser already completed decoding them
   useEffect(() => {
-    return () => {
-      if (imgRef.current) {
-        imgRef.current.onload = null;
-        imgRef.current.onerror = null;
+    const img = imgRef.current;
+    if (!img || !currentSrc) return;
+    if (img.complete) {
+      if (img.naturalWidth > 0) {
+        setIsLoaded(true);
+        setHasError(false);
+      } else {
+        // Cached broken image: advance immediately instead of stalling on skeleton
+        if (attemptIndex + 1 < candidates.length) {
+          setAttemptIndex((prev) => prev + 1);
+          setIsLoaded(false);
+        } else {
+          setHasError(true);
+          setIsLoaded(true);
+        }
       }
-    };
-  }, []);
+    }
+  }, [currentSrc, attemptIndex, candidates.length]);
 
   const handleImageLoad = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
     setIsLoaded(true);
+    setHasError(false);
     onLoad?.(e);
   };
 
   const handleImageError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
-    // If transformed URL failed, try original raw src
-    if (currentSrc !== src) {
-      setCurrentSrc(src);
-      return;
-    }
-    // If original failed and fallback provided, try fallback
-    if (fallbackSrc && currentSrc !== fallbackSrc) {
-      setCurrentSrc(fallbackSrc);
+    // Strictly advance to the next untested candidate; never bounce back to src
+    if (attemptIndex + 1 < candidates.length) {
+      setAttemptIndex((prev) => prev + 1);
+      setIsLoaded(false);
       return;
     }
     setHasError(true);
-    setIsLoaded(true); // Stop skeleton pulsing
+    setIsLoaded(true); // Stop skeleton pulsing immediately
     onError?.(e);
   };
-
-  // Generate responsive srcset only when supported
-  const srcSet = generateResponsiveSrcSet(currentSrc, [400, 800, 1200]);
-  const defaultOptimizedUrl = getOptimizedImageUrl(currentSrc, { width: priority ? 1200 : 800 });
 
   return (
     <div
       className={`relative overflow-hidden ${containerClassName}`}
       style={aspectRatio ? { aspectRatio } : undefined}
     >
-      {/* 1. Low-Quality Image Placeholder (LQIP) / Shimmer Skeleton to eliminate CLS */}
+      {/* 1. Shimmer Skeleton while actively loading */}
       {enableBlurUp && !isLoaded && !hasError && (
         <div
           aria-hidden="true"
@@ -102,11 +132,11 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
         </div>
       )}
 
-      {/* 2. Error Fallback Card if image fails completely */}
+      {/* 2. Error Fallback Card when all candidates fail */}
       {hasError && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-900/90 text-slate-500 p-2 text-center select-none">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-900/95 text-slate-500 p-3 text-center select-none">
           <svg
-            className="w-8 h-8 text-cyan-500/40 mb-1"
+            className="w-8 h-8 text-cyan-500/40 mb-1.5"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -116,27 +146,16 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
             <circle cx="9" cy="9" r="2" />
             <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
           </svg>
-          <span className="text-[10px] text-slate-400 font-mono truncate max-w-[120px]">{alt || 'Image Preview'}</span>
+          <span className="text-[10px] text-slate-400 font-mono line-clamp-2 max-w-[180px]">
+            {alt || 'Image Preview'}
+          </span>
         </div>
       )}
 
-      {/* 3. Main High-Performance Image Element */}
-      <picture>
-        {srcSet ? (
-          <>
-            <source
-              type="image/avif"
-              srcSet={srcSet}
-              sizes={sizes}
-            />
-            <source
-              type="image/webp"
-              srcSet={srcSet}
-              sizes={sizes}
-            />
-          </>
-        ) : null}
+      {/* 3. Main Image Element (no fake AVIF/WebP <source> wrappers) */}
+      {currentSrc && !hasError && (
         <img
+          key={currentSrc}
           ref={imgRef}
           src={defaultOptimizedUrl || currentSrc}
           srcSet={srcSet || undefined}
@@ -148,7 +167,7 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
           fetchPriority={priority ? 'high' : 'auto'}
           onLoad={handleImageLoad}
           onError={handleImageError}
-          className={`w-full h-full transition-opacity duration-300 ease-out transform-gpu will-change-transform ${
+          className={`w-full h-full transition-opacity duration-300 ease-out ${
             isLoaded && !hasError ? 'opacity-100' : 'opacity-0'
           } ${
             objectFit === 'contain'
@@ -159,7 +178,7 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
           } ${className}`}
           {...props}
         />
-      </picture>
+      )}
     </div>
   );
 };

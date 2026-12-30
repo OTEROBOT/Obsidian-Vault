@@ -33,7 +33,7 @@ import { Comment, MediaItem, UserProfile } from '../types';
 import { useTranslation } from '../context/LanguageContext';
 import { getDomainFromUrl } from '../utils/storage';
 import { ADMIN_EMAIL } from '../utils/supabase';
-import { isTwitterOrX, isPixiv, getSafeImageUrl } from '../utils/mediaProxy';
+import { isTwitterOrX, isPixiv, getSafeImageUrl, getCardThumbnailCandidates } from '../utils/mediaProxy';
 import { getSafeExternalUrl } from '../utils/urlParser';
 import { decodeHtmlEntities } from '../utils/text';
 import { findRelatedPosts, RelatedPostMatch } from '../utils/duplicateDetector';
@@ -703,7 +703,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
                   >
                     {relatedPosts.map((match) => {
                       const isDup = match.isDuplicate;
-                      const safeThumb = getSafeImageUrl(match.item.thumbnailUrl) || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=400&q=80';
+                      const thumb = getCardThumbnailCandidates(match.item.url, match.item.thumbnailUrl);
                       const cleanTitle = decodeHtmlEntities(match.item.title);
 
                       return (
@@ -720,7 +720,8 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
                             {/* Card Image */}
                             <div className="relative w-full aspect-[16/10] rounded-lg overflow-hidden bg-slate-950 border border-white/5">
                               <OptimizedImage
-                                src={safeThumb}
+                                src={thumb.primary || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=400&q=80'}
+                                fallbackSrcs={thumb.fallbacks}
                                 alt={cleanTitle}
                                 containerClassName="w-full h-full"
                                 objectFit="cover"

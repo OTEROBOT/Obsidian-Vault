@@ -4,6 +4,13 @@
  * caches results for instant speed, and prevents rate-limit failures.
  */
 
+import {
+  getDlsiteCoverCandidates,
+  isGenericDlsitePlaceholder,
+  isMshotsBlockedDomain,
+  upgradeInsecureThumbnailUrl,
+} from './mediaProxy';
+
 export interface ScrapedResult {
   title: string;
   description: string;
@@ -177,11 +184,24 @@ export async function scrapePageMetadata(targetUrl: string): Promise<ScrapedResu
     if (localRes.ok) {
       const json = await localRes.json();
       if (json && !json.fallback && (json.title || json.image)) {
+        const dlsiteCovers = cleanUrl.includes('dlsite.com') ? getDlsiteCoverCandidates(cleanUrl) : [];
+        const rawCandidates = Array.isArray(json.candidateImages)
+          ? json.candidateImages
+          : (json.image ? [json.image] : []);
+        const mergedCandidates = Array.from(new Set([
+          ...dlsiteCovers,
+          ...rawCandidates.map((u: string) => upgradeInsecureThumbnailUrl(u)),
+        ])).filter((u) => {
+          if (!u) return false;
+          if (dlsiteCovers.length > 0 && isGenericDlsitePlaceholder(u)) return false;
+          return true;
+        });
+
         result = {
           title: json.title || '',
           description: json.description || '',
-          image: json.image || '',
-          candidateImages: Array.isArray(json.candidateImages) ? json.candidateImages : (json.image ? [json.image] : []),
+          image: mergedCandidates[0] || upgradeInsecureThumbnailUrl(json.image) || '',
+          candidateImages: mergedCandidates,
           siteName: json.siteName || '',
           favicon: json.favicon || `https://www.google.com/s2/favicons?domain=${new URL(cleanUrl).hostname}&sz=64`,
           mediaType: json.mediaType || 'web',
@@ -277,14 +297,22 @@ export async function scrapePageMetadata(targetUrl: string): Promise<ScrapedResu
     return result;
   }
 
-  // Engine D: High-fidelity Live Web Snapshot fallback
+  // Engine D: DLsite CDN or Live Web Snapshot (only if not blocked by mshots)
   const hostname = new URL(cleanUrl).hostname;
-  const webSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`;
+  const dlsiteCovers = cleanUrl.includes('dlsite.com') ? getDlsiteCoverCandidates(cleanUrl) : [];
+  const webSnapshot = dlsiteCovers.length > 0
+    ? dlsiteCovers[0]
+    : (isMshotsBlockedDomain(cleanUrl)
+        ? ''
+        : `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`);
+  const fallbackCandidates = dlsiteCovers.length > 0
+    ? dlsiteCovers
+    : (webSnapshot ? [webSnapshot] : []);
   const fallbackResult: ScrapedResult = {
     title: hostname,
     description: '',
     image: webSnapshot,
-    candidateImages: [webSnapshot],
+    candidateImages: fallbackCandidates,
     siteName: hostname,
     favicon: `https://www.google.com/s2/favicons?domain=${hostname}&sz=64`,
     mediaType: 'web',

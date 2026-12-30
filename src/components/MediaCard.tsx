@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Play, 
   Volume2, 
@@ -25,7 +25,13 @@ import { Category, MediaItem, UserProfile } from '../types';
 import { useTranslation } from '../context/LanguageContext';
 import { getDomainFromUrl, safeConfirm } from '../utils/storage';
 import { ADMIN_EMAIL } from '../utils/supabase';
-import { isPixiv, isTwitterOrX, getSafeImageUrl, getPixivIllustId } from '../utils/mediaProxy';
+import {
+  isPixiv,
+  isTwitterOrX,
+  getCardThumbnailCandidates,
+  getNhentaiGalleryId,
+  isMshotsUrl,
+} from '../utils/mediaProxy';
 import { getSafeExternalUrl } from '../utils/urlParser';
 import { decodeHtmlEntities } from '../utils/text';
 import { checkRequiresJapanVpn } from '../utils/vpnDetector';
@@ -50,6 +56,54 @@ interface MediaCardProps {
   onDelete?: (itemId: string) => void;
   onTogglePin?: (itemId: string) => void;
   onSelectTag?: (tag: string) => void;
+}
+
+const nhentaiCoverCache = new Map<string, string[]>();
+const nhentaiInFlight = new Map<string, Promise<string[]>>();
+
+function fetchNhentaiCoverCandidates(itemUrl: string, galleryId: string): Promise<string[]> {
+  const mem = nhentaiCoverCache.get(galleryId);
+  if (mem) return Promise.resolve(mem);
+  try {
+    const raw = sessionStorage.getItem(`vault_nh_cover_${galleryId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        nhentaiCoverCache.set(galleryId, parsed);
+        return Promise.resolve(parsed);
+      }
+    }
+  } catch {}
+  const existing = nhentaiInFlight.get(galleryId);
+  if (existing) return existing;
+
+  const p = fetch(`/api/scrape-og?url=${encodeURIComponent(itemUrl)}`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      const imgs: string[] = [];
+      if (data?.image && !isMshotsUrl(data.image)) imgs.push(data.image);
+      if (Array.isArray(data?.candidateImages)) {
+        for (const c of data.candidateImages) {
+          if (typeof c === 'string' && c.startsWith('http') && !isMshotsUrl(c) && !imgs.includes(c)) {
+            imgs.push(c);
+          }
+        }
+      }
+      if (imgs.length > 0) {
+        nhentaiCoverCache.set(galleryId, imgs);
+        try {
+          sessionStorage.setItem(`vault_nh_cover_${galleryId}`, JSON.stringify(imgs));
+        } catch {}
+      }
+      return imgs;
+    })
+    .catch(() => [] as string[])
+    .finally(() => {
+      nhentaiInFlight.delete(galleryId);
+    });
+
+  nhentaiInFlight.set(galleryId, p);
+  return p;
 }
 
 const MediaCardComponent: React.FC<MediaCardProps> = ({
@@ -155,13 +209,41 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
   };
 
   const badge = getMediaTypeBadge();
-  const safeThumbnailUrl = getSafeImageUrl(item.thumbnailUrl) || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=800&q=80';
-  const illustId = isPixiv(item.url) ? getPixivIllustId(item.url) : null;
+  const nhentaiId = getNhentaiGalleryId(item.url);
+  const needsNhentaiResolve = Boolean(
+    nhentaiId && (!item.thumbnailUrl || isMshotsUrl(item.thumbnailUrl))
+  );
+  const [resolvedNhentaiCovers, setResolvedNhentaiCovers] = useState<string[]>(() =>
+    nhentaiId ? nhentaiCoverCache.get(nhentaiId) || [] : []
+  );
+
+  useEffect(() => {
+    if (!needsNhentaiResolve || !nhentaiId) return;
+    if (resolvedNhentaiCovers.length > 0) return;
+    let active = true;
+    fetchNhentaiCoverCandidates(item.url, nhentaiId).then((imgs) => {
+      if (active && imgs.length > 0) setResolvedNhentaiCovers(imgs);
+    });
+    return () => {
+      active = false;
+    };
+  }, [needsNhentaiResolve, nhentaiId, item.url, resolvedNhentaiCovers.length]);
+
+  const thumbnailCandidates = useMemo(() => {
+    const base = getCardThumbnailCandidates(item.url, item.thumbnailUrl);
+    if (resolvedNhentaiCovers.length > 0) {
+      const merged = Array.from(
+        new Set([...resolvedNhentaiCovers, base.primary, ...base.fallbacks].filter(Boolean))
+      );
+      return { primary: merged[0] || '', fallbacks: merged.slice(1) };
+    }
+    return base;
+  }, [item.url, item.thumbnailUrl, resolvedNhentaiCovers]);
 
   return (
     <div
       tabIndex={0}
-      className={`group relative flex rounded-2xl glass-card virtual-card-item overflow-hidden hover:border-cyan-500/40 hover:shadow-[0_10px_30px_rgba(6,182,212,0.15)] hover:-translate-y-1 focus-visible:ring-2 focus-visible:ring-cyan-400 focus:outline-none select-none transition-all duration-200 ${
+      className={`group relative flex rounded-2xl glass-card overflow-hidden hover:border-cyan-500/40 hover:shadow-[0_10px_30px_rgba(6,182,212,0.15)] hover:-translate-y-1 focus-visible:ring-2 focus-visible:ring-cyan-400 focus:outline-none select-none transition-all duration-200 ${
         viewMode === 'compact' ? 'flex-col sm:flex-row' : 'flex-col'
       }`}
       onMouseEnter={() => setIsHovered(true)}
@@ -193,13 +275,9 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
         onClick={() => onPreview(item)}
       >
         <OptimizedImage
-          src={safeThumbnailUrl}
-          alt={item.title}
-          fallbackSrc={
-            illustId
-              ? `https://embed.pixiv.net/decorate.php?illust_id=${illustId}`
-              : `https://s0.wp.com/mshots/v1/${encodeURIComponent(item.url)}?w=800&h=450`
-          }
+          src={thumbnailCandidates.primary}
+          alt={cleanTitle || item.title}
+          fallbackSrcs={thumbnailCandidates.fallbacks}
           containerClassName="w-full h-full"
           objectFit={currentImageFit}
           referrerPolicy="no-referrer"
