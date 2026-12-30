@@ -19,6 +19,7 @@ import {
 import { BannerSlide, SystemConfig } from '../types';
 import { usePageVisibility } from '../utils/pageVisibility';
 import { getOptimizedImageUrl } from '../utils/imageOptimizer';
+import { getSafeExternalUrl } from '../utils/urlParser';
 
 interface HeroBannerProps {
   config: SystemConfig;
@@ -443,12 +444,12 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
           </p>
 
           {/* Click-through link if configured for this slide */}
-          {activeSlide.linkUrl && (
+          {activeSlide.linkUrl && getSafeExternalUrl(activeSlide.linkUrl) !== '#' && (
             <div className="pt-1">
               <a
-                href={activeSlide.linkUrl}
+                href={getSafeExternalUrl(activeSlide.linkUrl)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-4 decoration-cyan-400/50"
               >
                 <span>เรียนรู้เพิ่มเติม / เปิดลิงก์</span>

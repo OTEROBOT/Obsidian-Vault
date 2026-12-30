@@ -18,6 +18,59 @@ import {
   Eye
 } from 'lucide-react';
 import { getPixivIllustId, getSafeImageUrl } from '../utils/mediaProxy';
+import { getSafeExternalUrl } from '../utils/urlParser';
+
+function renderSafeDescription(rawHtml: string): React.ReactNode[] {
+  if (!rawHtml) return [];
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, 'text/html');
+    const renderNode = (node: ChildNode, key: string): React.ReactNode => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return node.textContent;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) {
+        return null;
+      }
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'br') {
+        return <br key={key} />;
+      }
+      const children = Array.from(el.childNodes).map((child, idx) => renderNode(child, `${key}-${idx}`));
+      if (tag === 'a') {
+        const href = getSafeExternalUrl(el.getAttribute('href'));
+        if (href !== '#') {
+          return (
+            <a
+              key={key}
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-cyan-300 hover:text-cyan-200 underline break-all"
+            >
+              {children}
+            </a>
+          );
+        }
+        return <React.Fragment key={key}>{children}</React.Fragment>;
+      }
+      if (tag === 'strong' || tag === 'b') {
+        return <strong key={key} className="font-semibold text-slate-200">{children}</strong>;
+      }
+      if (tag === 'em' || tag === 'i') {
+        return <em key={key}>{children}</em>;
+      }
+      if (tag === 'p' || tag === 'div') {
+        return <p key={key} className="mb-1 last:mb-0">{children}</p>;
+      }
+      return <React.Fragment key={key}>{children}</React.Fragment>;
+    };
+    return Array.from(doc.body.childNodes).map((child, idx) => renderNode(child, `desc-${idx}`));
+  } catch {
+    return [rawHtml.replace(/<[^>]+>/g, '')];
+  }
+}
 
 interface PixivArtworkData {
   id: string;
@@ -141,7 +194,14 @@ export const PixivViewer: React.FC<PixivViewerProps> = ({
       document.body.removeChild(a);
       URL.revokeObjectURL(blobUrl);
     } catch {
-      window.open(originalDownloadUrl || currentImageUrl, '_blank');
+      const a = document.createElement('a');
+      a.href = getSafeExternalUrl(originalDownloadUrl || currentImageUrl);
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.download = `pixiv_${illustId || 'art'}_p${currentPage + 1}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
     } finally {
       setIsDownloading(false);
     }
@@ -173,15 +233,22 @@ export const PixivViewer: React.FC<PixivViewerProps> = ({
               </div>
               <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-400">
                 {data?.userName ? (
-                  <a
-                    href={`https://www.pixiv.net/users/${data.userId}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hover:text-cyan-300 transition-colors flex items-center gap-1 font-medium text-slate-300"
-                  >
-                    <User className="w-3 h-3 text-cyan-400" />
-                    <span>{data.userName}</span>
-                  </a>
+                  /^\d+$/.test(String(data.userId || '')) ? (
+                    <a
+                      href={`https://www.pixiv.net/users/${data.userId}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:text-cyan-300 transition-colors flex items-center gap-1 font-medium text-slate-300"
+                    >
+                      <User className="w-3 h-3 text-cyan-400" />
+                      <span>{data.userName}</span>
+                    </a>
+                  ) : (
+                    <span className="flex items-center gap-1 font-medium text-slate-300">
+                      <User className="w-3 h-3 text-cyan-400" />
+                      <span>{data.userName}</span>
+                    </span>
+                  )
                 ) : (
                   <span>pixiv.net</span>
                 )}
@@ -203,7 +270,7 @@ export const PixivViewer: React.FC<PixivViewerProps> = ({
               <RefreshCw className="w-4 h-4" />
             </button>
             <a
-              href={url}
+              href={getSafeExternalUrl(url)}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-500 text-white hover:bg-blue-400 transition-all shadow-md touch-target active:scale-95"
@@ -361,11 +428,7 @@ export const PixivViewer: React.FC<PixivViewerProps> = ({
               {/* Description */}
               {(data?.description || initialDesc) && (
                 <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 text-xs text-slate-300 leading-relaxed max-h-36 overflow-y-auto">
-                  <div
-                    dangerouslySetInnerHTML={{
-                      __html: data?.description || initialDesc || '',
-                    }}
-                  />
+                  <div>{renderSafeDescription(data?.description || initialDesc || '')}</div>
                 </div>
               )}
 
@@ -420,7 +483,7 @@ export const PixivViewer: React.FC<PixivViewerProps> = ({
           </div>
 
           <a
-            href={url}
+            href={getSafeExternalUrl(url)}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-500 text-white hover:bg-blue-400 transition-all touch-target shadow-lg shadow-blue-500/20"

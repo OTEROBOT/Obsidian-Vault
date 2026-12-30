@@ -423,15 +423,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       try {
         const text = event.target?.result as string;
         const parsed = JSON.parse(text);
-        if (parsed.items && Array.isArray(parsed.items)) {
+        if (parsed && Array.isArray(parsed.items)) {
           if (onImportBackupJson) {
             await onImportBackupJson(parsed);
           }
         } else {
-          alert('รูปแบบไฟล์สำรองไม่ถูกต้อง: ไม่พบรายการ items');
+          console.warn('Invalid JSON backup file: missing items array');
         }
       } catch (err) {
-        alert('ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์');
+        console.warn('Invalid JSON backup file:', err);
       }
     };
     reader.readAsText(file);

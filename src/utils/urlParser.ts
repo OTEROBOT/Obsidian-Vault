@@ -14,6 +14,29 @@ export interface ParsedUrlMetadata {
   siteName: string;
 }
 
+export function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function getSafeExternalUrl(raw?: string | null): string {
+  if (!raw) return '#';
+  const trimmed = raw.trim();
+  if (!trimmed) return '#';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return '#';
+  } catch {
+    return '#';
+  }
+}
+
 export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
   let cleanUrl = rawUrl.trim();
   if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
@@ -58,7 +81,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
 
   // 2. Direct Video / Audio / Image files
   if (cleanUrl.match(/\.(mp4|webm|mov|mkv)(\?.*)?$/i)) {
-    const fileName = decodeURIComponent(pathname.split('/').pop() || 'Video');
+    const fileName = safeDecodeURIComponent(pathname.split('/').pop() || 'Video');
     return {
       title: fileName,
       description: `Direct video file stream (${fileName})`,
@@ -71,7 +94,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
   }
 
   if (cleanUrl.match(/\.(mp3|wav|ogg|aac|flac|m4a)(\?.*)?$/i)) {
-    const fileName = decodeURIComponent(pathname.split('/').pop() || 'Audio Track');
+    const fileName = safeDecodeURIComponent(pathname.split('/').pop() || 'Audio Track');
     return {
       title: fileName,
       description: `Direct audio file stream (${fileName})`,
@@ -84,7 +107,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
   }
 
   if (cleanUrl.match(/\.(jpg|jpeg|png|gif|webp|svg|avif)(\?.*)?$/i)) {
-    const fileName = decodeURIComponent(pathname.split('/').pop() || 'Artwork');
+    const fileName = safeDecodeURIComponent(pathname.split('/').pop() || 'Artwork');
     return {
       title: fileName,
       description: `High-resolution image archive (${fileName})`,
@@ -101,7 +124,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
     // Tag or Artist page: /tag/artist:mamimi?next=1967815
     const tagMatch = pathname.match(/\/tag\/([^/?#]+)/i);
     if (tagMatch && tagMatch[1]) {
-      const rawTag = decodeURIComponent(tagMatch[1]).replace(/\+/g, ' ');
+      const rawTag = safeDecodeURIComponent(tagMatch[1]).replace(/\+/g, ' ');
       let displayTag = rawTag;
       const tagsList = ['Hentai', 'Manga'];
 
@@ -129,7 +152,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
     const galleryMatch = pathname.match(/\/g\/(\d+)\/([^/?#]+)/i);
     if (galleryMatch) {
       const gid = galleryMatch[1];
-      const gname = decodeURIComponent(galleryMatch[2]).replace(/_/g, ' ');
+      const gname = safeDecodeURIComponent(galleryMatch[2]).replace(/_/g, ' ');
       return {
         title: gname && gname.length > 2 ? gname : `Gallery #${gid} - E-Hentai`,
         description: `E-Hentai gallery archive #${gid}`,
@@ -268,7 +291,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
   const pathParts = pathname
     .split('/')
     .filter(Boolean)
-    .map((p) => decodeURIComponent(p).replace(/[-_+]/g, ' ').trim())
+    .map((p) => safeDecodeURIComponent(p).replace(/[-_+]/g, ' ').trim())
     .filter((p) => p.length > 0 && !/^\d+$/.test(p));
 
   if (pathParts.length > 0) {

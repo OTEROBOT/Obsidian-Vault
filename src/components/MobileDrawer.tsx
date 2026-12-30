@@ -200,7 +200,7 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
               )}
             </button>
 
-            {onOpenDuplicateChecker && (
+            {isRealAdmin && onOpenDuplicateChecker && (
               <button
                 onClick={() => {
                   onOpenDuplicateChecker();
@@ -228,8 +228,8 @@ export const MobileDrawer: React.FC<MobileDrawerProps> = ({
               </button>
             )}
 
-            {/* AI Auto-Categorize Trigger */}
-            {onOpenAiCategory && (
+            {/* AI Auto-Categorize Trigger (Admin only) */}
+            {isRealAdmin && onOpenAiCategory && (
               <button
                 onClick={() => {
                   onOpenAiCategory();

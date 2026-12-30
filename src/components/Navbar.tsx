@@ -397,8 +397,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </button>
 
-          {/* Duplicate Links Inspector Button */}
-          {onOpenDuplicateChecker && (
+          {/* Duplicate Links Inspector Button (Admin only) */}
+          {isRealAdmin && onOpenDuplicateChecker && (
             <button
               onClick={onOpenDuplicateChecker}
               title="ตรวจสอบและจัดการลิงก์ซ้ำ"
@@ -418,8 +418,8 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          {/* AI Auto-Categorize Button */}
-          {onOpenAiCategory && (
+          {/* AI Auto-Categorize Button (Admin only) */}
+          {isRealAdmin && onOpenAiCategory && (
             <button
               onClick={onOpenAiCategory}
               title="AI จัดหมวดหมู่อัตโนมัติ: ตรวจสอบและแก้ไขหมวดหมู่ให้ตรงกับลิงก์ต้นทางแท้จริง (เช่น X -> หมวดหมู่ X)"

@@ -227,15 +227,6 @@ export async function verifyAdminSession(): Promise<boolean> {
     if (session?.user?.email && session.user.email.toLowerCase().trim() === ADMIN_EMAIL.toLowerCase().trim()) {
       return true;
     }
-    if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem('obsidian_vault_user_v1');
-      if (stored) {
-        const u = JSON.parse(stored);
-        if (u?.isLoggedIn && u?.role === 'admin') {
-          return true;
-        }
-      }
-    }
     return false;
   } catch {
     return false;
@@ -362,45 +353,108 @@ export async function deleteItemFromSupabase(id: string): Promise<boolean> {
   }
 }
 
-/**
- * Patch item likes count directly in Supabase
- */
-export async function updateItemLikesInSupabase(itemId: string, newLikesCount: number): Promise<boolean> {
-  if (itemId === SYSTEM_CONFIG_ITEM_ID) return false;
+const CLIENT_UUID_KEY = 'obsidian_vault_client_uuid';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let memoryClientUuid = '';
+
+export function getOrCreateClientUuid(): string {
   try {
-    const { error } = await supabase
-      .from('vault_items')
-      .update({ likes_count: newLikesCount })
-      .eq('id', itemId);
-    if (error) {
-      console.warn('Supabase update likes warning:', error.message);
-      return false;
+    const saved = localStorage.getItem(CLIENT_UUID_KEY);
+    if (saved && UUID_REGEX.test(saved)) return saved;
+  } catch {
+    /* ignore storage errors */
+  }
+  if (!memoryClientUuid || !UUID_REGEX.test(memoryClientUuid)) {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      memoryClientUuid = crypto.randomUUID();
+    } else {
+      memoryClientUuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        const v = c === 'x' ? r : (r & 0x3) | 0x8;
+        return v.toString(16);
+      });
     }
-    return true;
+  }
+  try {
+    localStorage.setItem(CLIENT_UUID_KEY, memoryClientUuid);
+  } catch {
+    /* ignore storage errors */
+  }
+  return memoryClientUuid;
+}
+
+const viewedInTab = new Set<string>();
+
+/**
+ * Increment item views count safely via Supabase RPC (once per tab/session per item)
+ */
+export async function incrementItemViewInSupabase(itemId: string): Promise<number | null> {
+  if (
+    !itemId ||
+    itemId === SYSTEM_CONFIG_ITEM_ID ||
+    itemId === SYSTEM_DELETED_ITEMS_ID ||
+    itemId.startsWith('user_data_')
+  ) {
+    return null;
+  }
+
+  const key = `vault:viewed:${itemId}`;
+  try {
+    if (sessionStorage.getItem(key)) return null;
+  } catch {
+    /* fallback to in-memory Set */
+  }
+  if (viewedInTab.has(itemId)) return null;
+  viewedInTab.add(itemId);
+
+  try {
+    const { data, error } = await supabase.rpc('increment_vault_view', {
+      target_item_id: itemId,
+    });
+    if (error) {
+      viewedInTab.delete(itemId);
+      console.warn('Supabase increment view warning:', error.message);
+      return null;
+    }
+    try {
+      sessionStorage.setItem(key, '1');
+    } catch {
+      /* ignore */
+    }
+    return typeof data === 'number' ? data : null;
   } catch (e) {
-    console.warn('Supabase update likes exception:', e);
-    return false;
+    viewedInTab.delete(itemId);
+    console.warn('Supabase increment view exception:', e);
+    return null;
   }
 }
 
 /**
- * Patch item views count directly in Supabase
+ * Toggle item like state safely via Supabase RPC (enforces 1 like per account or guest browser)
  */
-export async function updateItemViewsInSupabase(itemId: string, newViewsCount: number): Promise<boolean> {
-  if (itemId === SYSTEM_CONFIG_ITEM_ID) return false;
+export async function setItemLikeInSupabase(itemId: string, liked: boolean): Promise<number | null> {
+  if (
+    !itemId ||
+    itemId === SYSTEM_CONFIG_ITEM_ID ||
+    itemId === SYSTEM_DELETED_ITEMS_ID ||
+    itemId.startsWith('user_data_')
+  ) {
+    return null;
+  }
   try {
-    const { error } = await supabase
-      .from('vault_items')
-      .update({ views_count: newViewsCount })
-      .eq('id', itemId);
+    const { data, error } = await supabase.rpc('set_vault_like', {
+      target_item_id: itemId,
+      client_id: getOrCreateClientUuid(),
+      liked,
+    });
     if (error) {
-      console.warn('Supabase update views warning:', error.message);
-      return false;
+      console.warn('Supabase set like warning:', error.message);
+      return null;
     }
-    return true;
+    return typeof data === 'number' ? data : null;
   } catch (e) {
-    console.warn('Supabase update views exception:', e);
-    return false;
+    console.warn('Supabase set like exception:', e);
+    return null;
   }
 }
 
@@ -495,7 +549,30 @@ export const VAULT_SYNC_CHANNEL_NAME = 'vault_realtime_sync_v2';
 export const vaultBroadcastChannel = supabase.channel(VAULT_SYNC_CHANNEL_NAME, {
   config: { broadcast: { self: false } },
 });
-vaultBroadcastChannel.subscribe();
+
+const vaultBroadcastListeners = new Set<(payload: any) => void>();
+let isVaultBroadcastBound = false;
+
+export function subscribeToVaultBroadcast(listener: (payload: any) => void): () => void {
+  vaultBroadcastListeners.add(listener);
+  if (!isVaultBroadcastBound) {
+    isVaultBroadcastBound = true;
+    vaultBroadcastChannel
+      .on('broadcast', { event: 'vault_sync' }, (e) => {
+        vaultBroadcastListeners.forEach((cb) => {
+          try {
+            cb(e.payload);
+          } catch (err) {
+            console.warn('Broadcast listener error:', err);
+          }
+        });
+      })
+      .subscribe();
+  }
+  return () => {
+    vaultBroadcastListeners.delete(listener);
+  };
+}
 
 // Browser-native BroadcastChannel for 0ms same-origin tab synchronization
 export const localVaultBroadcast =
@@ -598,7 +675,11 @@ export async function recordCloudDeletedItemIds(newDeletedIds: string[]): Promis
 export async function fetchConfigFromSupabase(): Promise<Partial<SystemConfig> | null> {
   // 1. Attempt reading from dedicated 'vault_config' table
   try {
-    const { data, error } = await supabase.from('vault_config').select('*').limit(1).maybeSingle();
+    const { data, error } = await supabase
+      .from('vault_config')
+      .select('*')
+      .eq('id', 'default')
+      .maybeSingle();
     if (!error && data) {
       let parsedSlides: any[] | undefined = undefined;
       if (data.banner_slides) {
@@ -761,13 +842,41 @@ export async function fetchCommentsFromSupabase(itemId?: string): Promise<Commen
   }
 }
 
-export async function saveCommentToSupabase(comment: Comment): Promise<boolean> {
+export async function saveCommentToSupabase(
+  comment: Comment
+): Promise<{ success: boolean; error?: string }> {
   try {
-    const row = mapCommentToRow(comment);
+    const { data: { session } } = await supabase.auth.getSession();
+    const sessionUser = session?.user;
+    const verifiedEmail = sessionUser?.email || null;
+    const isGoogleProvider = sessionUser?.app_metadata?.provider === 'google';
+    const isVerifiedAdmin = Boolean(
+      verifiedEmail && verifiedEmail.toLowerCase().trim() === ADMIN_EMAIL.toLowerCase().trim()
+    );
+
+    const row = {
+      id: comment.id,
+      item_id: comment.itemId,
+      author_name: comment.authorName,
+      author_avatar: comment.authorAvatar || null,
+      author_email: verifiedEmail,
+      is_google_user: isGoogleProvider,
+      is_admin: isVerifiedAdmin,
+      content: comment.content,
+      created_at: comment.createdAt,
+      likes: 0,
+    };
     const { error } = await supabase.from('vault_comments').insert(row);
-    return !error;
-  } catch {
-    return false;
+    if (error) {
+      console.warn('Supabase comment insert error:', error.message);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Comment insert failed',
+    };
   }
 }
 
@@ -781,100 +890,108 @@ export async function deleteCommentFromSupabase(id: string): Promise<boolean> {
 }
 
 // ----------------------------------------------------
-// User Profile Interactions Sync (Likes, Bookmarks across Devices & Browsers)
+// Bookmarks Sync (public.vault_bookmarks per authenticated account)
 // ----------------------------------------------------
-
-export interface UserInteractionsCloudData {
-  email: string;
-  likes: string[];
-  bookmarks: string[];
-  updatedAt: string;
-}
 
 export function getUserDataItemId(email: string): string {
   return 'user_data_' + email.toLowerCase().trim().replace(/[^a-z0-9_-]/gi, '_');
 }
 
-export async function fetchUserInteractionsFromSupabase(email: string): Promise<UserInteractionsCloudData | null> {
-  if (!email) return null;
-  const cleanEmail = email.toLowerCase().trim();
-  const id = getUserDataItemId(cleanEmail);
-
+export async function fetchBookmarksFromSupabase(
+  localGuestBookmarkIds: string[] = []
+): Promise<{ bookmarks: string[]; migratedGuest: boolean } | null> {
   try {
-    const { data, error } = await supabase
-      .from('vault_items')
-      .select('description')
-      .eq('id', id)
-      .maybeSingle();
+    const { data: { session } } = await supabase.auth.getSession();
+    const userId = session?.user?.id;
+    if (!userId) return null;
 
-    if (!error && data?.description) {
-      try {
-        const parsed = JSON.parse(data.description);
-        return {
-          email: cleanEmail,
-          likes: Array.isArray(parsed.likes) ? parsed.likes : [],
-          bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-          updatedAt: parsed.updatedAt || new Date().toISOString(),
-        };
-      } catch {
-        // Continue to fresh state
+    let migratedGuest = false;
+    if (localGuestBookmarkIds.length > 0) {
+      const { data: validItems, error: validError } = await supabase
+        .from('vault_items')
+        .select('id')
+        .in('id', localGuestBookmarkIds);
+
+      if (!validError) {
+        const rows = (validItems ?? []).map((item) => ({
+          user_id: userId,
+          item_id: item.id,
+        }));
+        if (rows.length > 0) {
+          const { error: upsertError } = await supabase
+            .from('vault_bookmarks')
+            .upsert(rows, { onConflict: 'user_id,item_id', ignoreDuplicates: true });
+          if (!upsertError) {
+            migratedGuest = true;
+          }
+        } else {
+          migratedGuest = true;
+        }
       }
     }
 
-    // New user with no prior cloud interactions record starts with clean 0 likes and 0 bookmarks
+    const { data, error } = await supabase
+      .from('vault_bookmarks')
+      .select('item_id');
+
+    if (error) {
+      console.warn('Supabase fetch bookmarks warning:', error.message);
+      return null;
+    }
+
     return {
-      email: cleanEmail,
-      likes: [],
-      bookmarks: [],
-      updatedAt: new Date().toISOString(),
+      bookmarks: (data || []).map((row) => row.item_id),
+      migratedGuest,
     };
   } catch (err) {
-    console.warn('Fetch user interactions exception:', err);
+    console.warn('Supabase fetch bookmarks exception:', err);
     return null;
   }
 }
 
-export async function saveUserInteractionsToSupabase(
-  email: string,
-  likes: string[],
-  bookmarks: string[]
-): Promise<boolean> {
-  if (!email) return false;
-  const cleanEmail = email.toLowerCase().trim();
-  const id = getUserDataItemId(cleanEmail);
-
-  const payload: UserInteractionsCloudData = {
-    email: cleanEmail,
-    likes: Array.from(new Set(likes)),
-    bookmarks: Array.from(new Set(bookmarks)),
-    updatedAt: new Date().toISOString(),
-  };
-
-  const row = {
-    id,
-    title: `USER_INTERACTIONS_${cleanEmail}`,
-    description: JSON.stringify(payload),
-    url: `https://obsidianvault.internal/userdata/${encodeURIComponent(cleanEmail)}`,
-    media_type: 'web',
-    category_id: 'tech',
-    tags: ['system-user-data'],
-    source: 'system',
-    created_by: cleanEmail,
-    views_count: 0,
-    likes_count: 0,
-    is_pinned: false,
-    updated_at: new Date().toISOString(),
-  };
-
+export async function setBookmarkInSupabase(itemId: string, saved: boolean): Promise<boolean> {
   try {
-    const { error } = await supabase.from('vault_items').upsert(row, { onConflict: 'id' });
+    const { data: { session } } = await supabase.auth.getSession();
+    const userId = session?.user?.id;
+    if (!userId) return false;
+
+    const table = supabase.from('vault_bookmarks');
+    const { error } = saved
+      ? await table.upsert(
+          { user_id: userId, item_id: itemId },
+          { onConflict: 'user_id,item_id', ignoreDuplicates: true }
+        )
+      : await table.delete().eq('user_id', userId).eq('item_id', itemId);
+
     if (error) {
-      console.warn('Supabase save user interactions error:', error.message);
+      console.warn('Supabase set bookmark warning:', error.message);
       return false;
     }
     return true;
-  } catch (e) {
-    console.warn('Supabase save user interactions exception:', e);
+  } catch (err) {
+    console.warn('Supabase set bookmark exception:', err);
+    return false;
+  }
+}
+
+export async function clearAllBookmarksInSupabase(): Promise<boolean> {
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    const userId = session?.user?.id;
+    if (!userId) return false;
+
+    const { error } = await supabase
+      .from('vault_bookmarks')
+      .delete()
+      .eq('user_id', userId);
+
+    if (error) {
+      console.warn('Supabase clear bookmarks warning:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Supabase clear bookmarks exception:', err);
     return false;
   }
 }
@@ -966,6 +1083,7 @@ export function mapSupabaseUserToProfile(user: User | null): UserProfile | null 
       `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(email)}`,
     role: isAdmin ? 'admin' : 'user',
     isLoggedIn: true,
+    isGoogleAuth: user.app_metadata?.provider === 'google',
   };
 }
 

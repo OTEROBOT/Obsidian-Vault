@@ -119,7 +119,6 @@ export const BannerSlideEditor: React.FC<BannerSlideEditorProps> = ({
   // Delete slide
   const handleDeleteSlide = (id: string) => {
     if (slides.length <= 1) {
-      alert('ต้องมีแบนเนอร์อย่างน้อย 1 สไลด์ครับ');
       return;
     }
     const filtered = slides.filter((s) => s.id !== id);

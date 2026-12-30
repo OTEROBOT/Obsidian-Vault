@@ -1,6 +1,72 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ExternalLink, Copy, Check, Loader2, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { getTwitterHandle } from '../utils/mediaProxy';
+import { getSafeExternalUrl } from '../utils/urlParser';
+
+const ALLOWED_OEMBED_HOSTS = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com', 't.co']);
+
+function buildSafeTweetBlockquote(rawHtml: string): HTMLElement | null {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, 'text/html');
+    const sourceQuote = doc.querySelector('blockquote.twitter-tweet');
+    if (!sourceQuote) return null;
+
+    const cleanQuote = document.createElement('blockquote');
+    cleanQuote.className = 'twitter-tweet';
+    cleanQuote.setAttribute('data-theme', 'dark');
+    cleanQuote.setAttribute('data-dnt', 'true');
+    cleanQuote.setAttribute('data-align', 'center');
+
+    const cloneSafeNode = (node: ChildNode, target: HTMLElement) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        target.appendChild(document.createTextNode(node.textContent || ''));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'iframe' || tag === 'object' || tag === 'embed') {
+        return;
+      }
+      if (tag === 'br') {
+        target.appendChild(document.createElement('br'));
+        return;
+      }
+      if (tag === 'p') {
+        const p = document.createElement('p');
+        el.childNodes.forEach((child) => cloneSafeNode(child, p));
+        target.appendChild(p);
+        return;
+      }
+      if (tag === 'a') {
+        const safeHref = getSafeExternalUrl(el.getAttribute('href'));
+        if (safeHref !== '#') {
+          try {
+            const parsedHref = new URL(safeHref);
+            if (parsedHref.protocol === 'https:' && ALLOWED_OEMBED_HOSTS.has(parsedHref.hostname.toLowerCase())) {
+              const a = document.createElement('a');
+              a.href = parsedHref.toString();
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+              el.childNodes.forEach((child) => cloneSafeNode(child, a));
+              target.appendChild(a);
+              return;
+            }
+          } catch {}
+        }
+        el.childNodes.forEach((child) => cloneSafeNode(child, target));
+        return;
+      }
+      el.childNodes.forEach((child) => cloneSafeNode(child, target));
+    };
+
+    sourceQuote.childNodes.forEach((child) => cloneSafeNode(child, cleanQuote));
+    return cleanQuote;
+  } catch {
+    return null;
+  }
+}
 
 interface TwitterEmbedProps {
   url: string;
@@ -77,20 +143,51 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
       const data = await res.json();
       setOembedData(data);
       setIsLoading(false);
-
-      // Render the Twitter widget once HTML is mounted
-      setTimeout(async () => {
-        const twttr = await loadTwitterSDK();
-        if (twttr && twttr.widgets && containerRef.current) {
-          twttr.widgets.load(containerRef.current);
-          setWidgetReady(true);
-        }
-      }, 100);
     } catch (err: any) {
       setError(err?.message || 'เกิดข้อผิดพลาดในการโหลดเนื้อหาจาก X');
       setIsLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!isPost || !oembedData?.html || !containerRef.current) return;
+    const container = containerRef.current;
+    container.textContent = '';
+    const safeQuote = buildSafeTweetBlockquote(oembedData.html);
+    if (!safeQuote) return;
+    container.appendChild(safeQuote);
+
+    let cancelled = false;
+    loadTwitterSDK().then((twttr) => {
+      if (!cancelled && twttr && twttr.widgets && containerRef.current) {
+        twttr.widgets.load(containerRef.current);
+        setWidgetReady(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPost, oembedData]);
+
+  useEffect(() => {
+    if (!isPost || !oembedData?.html || !containerRef.current) return;
+    const container = containerRef.current;
+    container.textContent = '';
+    const safeQuote = buildSafeTweetBlockquote(oembedData.html);
+    if (!safeQuote) return;
+    container.appendChild(safeQuote);
+
+    let cancelled = false;
+    loadTwitterSDK().then((twttr) => {
+      if (!cancelled && twttr && twttr.widgets && containerRef.current) {
+        twttr.widgets.load(containerRef.current);
+        setWidgetReady(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isPost, oembedData]);
 
   useEffect(() => {
     if (isPost) {
@@ -146,7 +243,7 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
               </button>
             )}
             <a
-              href={url}
+              href={getSafeExternalUrl(url)}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-white text-black hover:bg-slate-200 transition-all shadow-md touch-target active:scale-95"
@@ -171,7 +268,6 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
             <div
               ref={containerRef}
               className="w-full flex justify-center [&_.twitter-tweet]:!mx-auto [&_.twitter-tweet]:!max-w-xl [&_.twitter-tweet]:!w-full"
-              dangerouslySetInnerHTML={{ __html: oembedData.html }}
             />
           </div>
         )}
@@ -227,7 +323,7 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
               <span>{copied ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}</span>
             </button>
             <a
-              href={url}
+              href={getSafeExternalUrl(url)}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-white text-black hover:bg-slate-200 transition-all touch-target"

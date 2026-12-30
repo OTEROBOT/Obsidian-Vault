@@ -1,9 +1,117 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import path from 'path';
 import sharp from 'sharp';
 import { defineConfig, Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const ALLOWED_TWITTER_HOSTS = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com']);
+
+function isPrivateOrBlockedIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (normalized.startsWith('::ffff:')) {
+    return isPrivateOrBlockedIp(normalized.slice(7));
+  }
+  const family = net.isIP(normalized);
+  if (family === 4) {
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (family === 6) {
+    if (normalized === '::1' || normalized === '::') return true;
+    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
+    if (/^fe[89ab]/.test(normalized)) return true;
+    if (normalized.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+function isAllowedPixivHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'pximg.net' || h.endsWith('.pximg.net') || h === 'pixiv.net' || h.endsWith('.pixiv.net');
+}
+
+function toSafeHttpUrl(raw: string, baseUrl?: string): string | null {
+  try {
+    const resolved = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return null;
+    }
+    return resolved.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Unsupported URL scheme');
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error('Blocked hostname');
+  }
+  if (net.isIP(hostname)) {
+    if (isPrivateOrBlockedIp(hostname)) {
+      throw new Error('Blocked IP address');
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(hostname, { all: true });
+  if (!records.length || records.some((r) => isPrivateOrBlockedIp(r.address))) {
+    throw new Error('Blocked resolved address');
+  }
+  return parsed;
+}
+
+async function safeFetchWithRedirects(
+  initialUrl: string,
+  init: RequestInit,
+  hostValidator?: (parsed: URL) => boolean,
+  maxRedirects = 3
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  for (let i = 0; i <= maxRedirects; i++) {
+    const parsed = await assertSafePublicUrl(currentUrl);
+    if (hostValidator && !hostValidator(parsed)) {
+      throw new Error('Forbidden domain');
+    }
+    const res = await fetch(currentUrl, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location || i === maxRedirects) {
+        throw new Error('Too many redirects');
+      }
+      const nextUrl = toSafeHttpUrl(location, currentUrl);
+      if (!nextUrl) {
+        throw new Error('Invalid redirect target');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error('Redirect limit exceeded');
+}
 
 // High-speed in-memory buffer cache for transcoded WebP/AVIF assets (max 150 items)
 const imageBufferCache = new Map<string, { buffer: Buffer; contentType: string }>();
@@ -42,7 +150,23 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(tweetUrl)}&theme=dark&align=center&dnt=true&omit_script=false`;
+            let parsedTweet: URL;
+            try {
+              parsedTweet = new URL(tweetUrl);
+            } catch {
+              res.setHeader('Content-Type', 'application/json');
+              res.statusCode = 400;
+              res.end(JSON.stringify({ error: 'Invalid url parameter' }));
+              return;
+            }
+            if (parsedTweet.protocol !== 'https:' || !ALLOWED_TWITTER_HOSTS.has(parsedTweet.hostname.toLowerCase())) {
+              res.setHeader('Content-Type', 'application/json');
+              res.statusCode = 403;
+              res.end(JSON.stringify({ error: 'Only X/Twitter HTTPS URLs are allowed' }));
+              return;
+            }
+
+            const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(parsedTweet.toString())}&theme=dark&align=center&dnt=true&omit_script=true`;
             const oembedRes = await fetch(oembedApi, {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -63,10 +187,10 @@ function openGraphScraperPlugin(): Plugin {
             res.statusCode = 200;
             res.end(JSON.stringify(oembedJson));
             return;
-          } catch (err: any) {
+          } catch {
             res.setHeader('Content-Type', 'application/json');
             res.statusCode = 500;
-            res.end(JSON.stringify({ error: err?.message || 'Server error fetching tweet oEmbed' }));
+            res.end(JSON.stringify({ error: 'Server error fetching tweet oEmbed' }));
             return;
           }
         }
@@ -84,10 +208,10 @@ function openGraphScraperPlugin(): Plugin {
               illustId = m1 ? m1[1] : (m2 ? m2[1] : null);
             }
 
-            if (!illustId) {
+            if (!illustId || !/^\d{1,20}$/.test(illustId)) {
               res.setHeader('Content-Type', 'application/json');
               res.statusCode = 400;
-              res.end(JSON.stringify({ error: 'Missing Pixiv illust id or url' }));
+              res.end(JSON.stringify({ error: 'Invalid Pixiv illust id or url' }));
               return;
             }
 
@@ -116,7 +240,7 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const pageCount = b.pageCount || 1;
+            const pageCount = Math.min(Math.max(Number(b.pageCount) || 1, 1), 200);
             const regularTemplate = b.urls?.regular || '';
             const originalTemplate = b.urls?.original || '';
 
@@ -138,7 +262,7 @@ function openGraphScraperPlugin(): Plugin {
               title: b.title || `Pixiv #${illustId}`,
               description: b.description || '',
               userName: b.userName || 'Unknown Artist',
-              userId: b.userId || '',
+              userId: /^\d+$/.test(String(b.userId || '')) ? String(b.userId) : '',
               userAvatar: b.profileImageUrl ? `/api/pixiv-image?url=${encodeURIComponent(b.profileImageUrl)}` : '',
               tags: Array.isArray(b.tags?.tags) ? b.tags.tags.map((t: any) => t.tag) : [],
               pageCount,
@@ -157,10 +281,10 @@ function openGraphScraperPlugin(): Plugin {
             res.statusCode = 200;
             res.end(JSON.stringify(result));
             return;
-          } catch (err: any) {
+          } catch {
             res.setHeader('Content-Type', 'application/json');
             res.statusCode = 500;
-            res.end(JSON.stringify({ error: err?.message || 'Server error fetching Pixiv artwork' }));
+            res.end(JSON.stringify({ error: 'Server error fetching Pixiv artwork' }));
             return;
           }
         }
@@ -177,15 +301,20 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const parsed = new URL(imageUrl);
-            const isAllowed = parsed.hostname.endsWith('pximg.net') || parsed.hostname.endsWith('pixiv.net');
-            if (!isAllowed) {
+            let parsed: URL;
+            try {
+              parsed = new URL(imageUrl);
+            } catch {
+              res.statusCode = 400;
+              res.end('Invalid url');
+              return;
+            }
+            if (parsed.protocol !== 'https:' || !isAllowedPixivHost(parsed.hostname)) {
               res.statusCode = 403;
               res.end('Forbidden domain');
               return;
             }
 
-            // Desired width & quality
             const targetWidth = parseInt(reqUrl.searchParams.get('w') || '0', 10);
             const quality = Math.min(100, Math.max(30, parseInt(reqUrl.searchParams.get('q') || '80', 10)));
             const acceptHeader = req.headers['accept'] || '';
@@ -198,7 +327,7 @@ function openGraphScraperPlugin(): Plugin {
               format = 'jpeg';
             }
 
-            const cacheKey = `pixiv:${imageUrl}:w=${targetWidth}:q=${quality}:f=${format}`;
+            const cacheKey = `pixiv:${parsed.toString()}:w=${targetWidth}:q=${quality}:f=${format}`;
             const cached = imageBufferCache.get(cacheKey);
             if (cached) {
               res.setHeader('Content-Type', cached.contentType);
@@ -210,12 +339,16 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const imgRes = await fetch(imageUrl, {
-              headers: {
-                'Referer': 'https://www.pixiv.net/',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            const imgRes = await safeFetchWithRedirects(
+              parsed.toString(),
+              {
+                headers: {
+                  'Referer': 'https://www.pixiv.net/',
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                },
               },
-            });
+              (p) => p.protocol === 'https:' && isAllowedPixivHost(p.hostname)
+            );
 
             if (!imgRes.ok) {
               res.statusCode = imgRes.status;
@@ -223,7 +356,25 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
+            const upstreamType = (imgRes.headers.get('content-type') || '').toLowerCase();
+            if (!upstreamType.startsWith('image/')) {
+              res.statusCode = 415;
+              res.end('Unsupported media type');
+              return;
+            }
+            const contentLength = Number(imgRes.headers.get('content-length') || '0');
+            if (contentLength > MAX_IMAGE_BYTES) {
+              res.statusCode = 413;
+              res.end('Image too large');
+              return;
+            }
+
             const arrayBuffer = await imgRes.arrayBuffer();
+            if (arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
+              res.statusCode = 413;
+              res.end('Image too large');
+              return;
+            }
             let transformer = sharp(Buffer.from(arrayBuffer));
 
             if (targetWidth > 0 && targetWidth < 3000) {
@@ -253,9 +404,9 @@ function openGraphScraperPlugin(): Plugin {
             res.statusCode = 200;
             res.end(outputBuffer);
             return;
-          } catch (err: any) {
+          } catch {
             res.statusCode = 500;
-            res.end('Proxy error: ' + (err?.message || 'unknown'));
+            res.end('Proxy error');
             return;
           }
         }
@@ -266,9 +417,18 @@ function openGraphScraperPlugin(): Plugin {
             const reqUrl = new URL(req.url, 'http://localhost:3000');
             const targetUrl = reqUrl.searchParams.get('url');
 
-            if (!targetUrl || !targetUrl.startsWith('http')) {
+            if (!targetUrl) {
               res.statusCode = 400;
               res.end('Invalid url parameter');
+              return;
+            }
+
+            let parsedTarget: URL;
+            try {
+              parsedTarget = await assertSafePublicUrl(targetUrl);
+            } catch {
+              res.statusCode = 403;
+              res.end('Invalid or disallowed url');
               return;
             }
 
@@ -284,7 +444,7 @@ function openGraphScraperPlugin(): Plugin {
               format = 'jpeg';
             }
 
-            const cacheKey = `opt:${targetUrl}:w=${targetWidth}:q=${quality}:f=${format}`;
+            const cacheKey = `opt:${parsedTarget.toString()}:w=${targetWidth}:q=${quality}:f=${format}`;
             const cached = imageBufferCache.get(cacheKey);
             if (cached) {
               res.setHeader('Content-Type', cached.contentType);
@@ -296,10 +456,10 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const fetchRes = await fetch(targetUrl, {
+            const fetchRes = await safeFetchWithRedirects(parsedTarget.toString(), {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+                'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
               },
             });
 
@@ -309,7 +469,25 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
+            const upstreamType = (fetchRes.headers.get('content-type') || '').toLowerCase();
+            if (!upstreamType.startsWith('image/')) {
+              res.statusCode = 415;
+              res.end('Unsupported media type');
+              return;
+            }
+            const contentLength = Number(fetchRes.headers.get('content-length') || '0');
+            if (contentLength > MAX_IMAGE_BYTES) {
+              res.statusCode = 413;
+              res.end('Image too large');
+              return;
+            }
+
             const arrayBuffer = await fetchRes.arrayBuffer();
+            if (arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
+              res.statusCode = 413;
+              res.end('Image too large');
+              return;
+            }
             let transformer = sharp(Buffer.from(arrayBuffer));
 
             if (targetWidth > 0 && targetWidth < 3000) {
@@ -339,9 +517,9 @@ function openGraphScraperPlugin(): Plugin {
             res.statusCode = 200;
             res.end(outputBuffer);
             return;
-          } catch (err: any) {
+          } catch {
             res.statusCode = 500;
-            res.end('Optimization error: ' + (err?.message || 'unknown'));
+            res.end('Optimization error');
             return;
           }
         }
@@ -360,11 +538,22 @@ function openGraphScraperPlugin(): Plugin {
               return;
             }
 
-            const lowerUrl = targetUrl.toLowerCase();
-            const parsedTarget = new URL(targetUrl);
+            let parsedTarget: URL;
+            try {
+              parsedTarget = await assertSafePublicUrl(targetUrl);
+            } catch {
+              res.setHeader('Content-Type', 'application/json');
+              res.statusCode = 403;
+              res.end(JSON.stringify({ error: 'Invalid or disallowed url' }));
+              return;
+            }
+
+            const cleanTargetUrl = parsedTarget.toString();
+            const lowerUrl = cleanTargetUrl.toLowerCase();
+            const lowerHost = parsedTarget.hostname.toLowerCase();
 
             // YouTube shortcut
-            const ytMatch = targetUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
+            const ytMatch = cleanTargetUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
             if (ytMatch && ytMatch[1]) {
               const videoId = ytMatch[1];
               res.setHeader('Content-Type', 'application/json');
@@ -417,7 +606,7 @@ function openGraphScraperPlugin(): Plugin {
               res.end(JSON.stringify({
                 title: path.basename(parsedTarget.pathname),
                 description: 'Direct image archive',
-                image: targetUrl,
+                image: cleanTargetUrl,
                 siteName: parsedTarget.hostname,
                 favicon: `${parsedTarget.origin}/favicon.ico`,
                 mediaType: 'image',
@@ -426,8 +615,8 @@ function openGraphScraperPlugin(): Plugin {
             }
 
             // Pixiv Artwork Shortcut
-            if (parsedTarget.hostname.includes('pixiv.net')) {
-              const pixivMatch = targetUrl.match(/artworks\/(\d+)/i) || targetUrl.match(/[?&]illust_id=(\d+)/i);
+            if (lowerHost === 'pixiv.net' || lowerHost.endsWith('.pixiv.net')) {
+              const pixivMatch = cleanTargetUrl.match(/artworks\/(\d+)/i) || cleanTargetUrl.match(/[?&]illust_id=(\d+)/i);
               if (pixivMatch && pixivMatch[1]) {
                 const illustId = pixivMatch[1];
                 try {
@@ -471,9 +660,9 @@ function openGraphScraperPlugin(): Plugin {
             }
 
             // Twitter / X Status Shortcut
-            if ((parsedTarget.hostname.includes('x.com') || parsedTarget.hostname.includes('twitter.com')) && targetUrl.includes('/status/')) {
+            if (ALLOWED_TWITTER_HOSTS.has(lowerHost) && cleanTargetUrl.includes('/status/')) {
               try {
-                const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(targetUrl)}&theme=dark`;
+                const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(cleanTargetUrl)}&theme=dark&omit_script=true`;
                 const oembedRes = await fetch(oembedApi, {
                   headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -482,7 +671,7 @@ function openGraphScraperPlugin(): Plugin {
                 });
                 if (oembedRes.ok) {
                   const oData = await oembedRes.json();
-                  const snapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(targetUrl)}?w=800&h=450`;
+                  const snapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanTargetUrl)}?w=800&h=450`;
                   res.setHeader('Content-Type', 'application/json');
                   res.statusCode = 200;
                   res.end(JSON.stringify({
@@ -501,109 +690,113 @@ function openGraphScraperPlugin(): Plugin {
 
             // E-Hentai / Mature site cookies
             let customCookies = '';
-            if (parsedTarget.hostname.includes('e-hentai.org') || parsedTarget.hostname.includes('exhentai.org')) {
+            if (
+              lowerHost === 'e-hentai.org' ||
+              lowerHost.endsWith('.e-hentai.org') ||
+              lowerHost === 'exhentai.org' ||
+              lowerHost.endsWith('.exhentai.org')
+            ) {
               customCookies = 'nw=1';
             }
 
-            // Fetch external HTML with timeout
+            // Fetch external HTML with timeout & SSRF-safe redirects
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 4500);
 
             try {
-              const fetchRes = await fetch(targetUrl, {
+              const fetchRes = await safeFetchWithRedirects(cleanTargetUrl, {
                 signal: controller.signal,
                 headers: {
                   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
                   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
                   'Accept-Language': 'en-US,en;q=0.9,th;q=0.8,ja;q=0.7',
-                  'Cookie': customCookies,
+                  ...(customCookies ? { 'Cookie': customCookies } : {}),
                 },
               });
               clearTimeout(timeout);
 
               if (fetchRes.ok) {
-                const html = await fetchRes.text();
+                const contentType = (fetchRes.headers.get('content-type') || '').toLowerCase();
+                if (!contentType || contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+                  const html = (await fetchRes.text()).slice(0, 1_000_000);
 
-                const getMeta = (names: string[]): string | null => {
-                  for (const n of names) {
-                    const r1 = new RegExp(`<meta[^>]+(?:property|name)=["']${n}["'][^>]+content=["']([^"']*)["']`, 'i');
-                    const r2 = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${n}["']`, 'i');
-                    const m1 = html.match(r1);
-                    if (m1 && m1[1]) return m1[1].trim();
-                    const m2 = html.match(r2);
-                    if (m2 && m2[1]) return m2[1].trim();
+                  const getMeta = (names: string[]): string | null => {
+                    for (const n of names) {
+                      const r1 = new RegExp(`<meta[^>]+(?:property|name)=["']${n}["'][^>]+content=["']([^"']*)["']`, 'i');
+                      const r2 = new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${n}["']`, 'i');
+                      const m1 = html.match(r1);
+                      if (m1 && m1[1]) return m1[1].trim();
+                      const m2 = html.match(r2);
+                      if (m2 && m2[1]) return m2[1].trim();
+                    }
+                    return null;
+                  };
+
+                  let title = getMeta(['og:title', 'twitter:title']);
+                  if (!title) {
+                    const tm = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+                    if (tm && tm[1]) title = tm[1].trim();
                   }
-                  return null;
-                };
 
-                let title = getMeta(['og:title', 'twitter:title']);
-                if (!title) {
-                  const tm = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-                  if (tm && tm[1]) title = tm[1].trim();
-                }
+                  const description = getMeta(['og:description', 'twitter:description', 'description']) || '';
+                  const ogImageRaw = getMeta(['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src', 'image']);
 
-                const description = getMeta(['og:description', 'twitter:description', 'description']) || '';
-                let ogImage = getMeta(['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src', 'image']);
+                  const candidateImages: string[] = [];
+                  const seen = new Set<string>();
 
-                const candidateImages: string[] = [];
-                const seen = new Set<string>();
+                  if (ogImageRaw) {
+                    const safeOgImage = toSafeHttpUrl(ogImageRaw, cleanTargetUrl);
+                    if (safeOgImage) {
+                      candidateImages.push(safeOgImage);
+                      seen.add(safeOgImage);
+                    }
+                  }
 
-                if (ogImage) {
-                  try {
-                    if (!ogImage.startsWith('http')) ogImage = new URL(ogImage, targetUrl).toString();
-                    candidateImages.push(ogImage);
-                    seen.add(ogImage);
-                  } catch {}
-                }
-
-                // Discover images from <img> tags in HTML
-                const imgTagRegex = /<img\b([^>]*)>/gi;
-                let imgMatch;
-                while ((imgMatch = imgTagRegex.exec(html)) !== null && candidateImages.length < 15) {
-                  const attrs = imgMatch[1];
-                  const srcMatch = attrs.match(/\b(?:data-(?:highres|original|src|thumb)|src)=["']([^"']+)["']/i);
-                  if (srcMatch && srcMatch[1]) {
-                    const raw = srcMatch[1].trim();
-                    if (!raw.includes('spacer') && !raw.includes('pixel') && !raw.includes('1x1') && !raw.includes('favicon') && !raw.startsWith('data:image/svg')) {
-                      try {
-                        const full = raw.startsWith('http') ? raw : new URL(raw, targetUrl).toString();
-                        if (!seen.has(full)) {
+                  const imgTagRegex = /<img\b([^>]*)>/gi;
+                  let imgMatch;
+                  while ((imgMatch = imgTagRegex.exec(html)) !== null && candidateImages.length < 15) {
+                    const attrs = imgMatch[1];
+                    const srcMatch = attrs.match(/\b(?:data-(?:highres|original|src|thumb)|src)=["']([^"']+)["']/i);
+                    if (srcMatch && srcMatch[1]) {
+                      const raw = srcMatch[1].trim();
+                      if (!raw.includes('spacer') && !raw.includes('pixel') && !raw.includes('1x1') && !raw.includes('favicon') && !raw.startsWith('data:')) {
+                        const full = toSafeHttpUrl(raw, cleanTargetUrl);
+                        if (full && !seen.has(full)) {
                           seen.add(full);
                           candidateImages.push(full);
                         }
-                      } catch {}
+                      }
                     }
                   }
+
+                  const liveSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanTargetUrl)}?w=800&h=450`;
+                  const chosenImage = candidateImages.length > 0 ? candidateImages[0] : liveSnapshot;
+                  if (!candidateImages.includes(liveSnapshot)) {
+                    candidateImages.push(liveSnapshot);
+                  }
+
+                  const siteName = getMeta(['og:site_name', 'application-name', 'publisher']) || parsedTarget.hostname.replace(/^www\./, '');
+                  const favicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsedTarget.hostname)}&sz=64`;
+
+                  res.setHeader('Content-Type', 'application/json');
+                  res.statusCode = 200;
+                  res.end(JSON.stringify({
+                    title: title || parsedTarget.hostname,
+                    description,
+                    image: chosenImage,
+                    candidateImages,
+                    siteName,
+                    favicon,
+                    mediaType: 'web',
+                  }));
+                  return;
                 }
-
-                const liveSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(targetUrl)}?w=800&h=450`;
-                const chosenImage = candidateImages.length > 0 ? candidateImages[0] : liveSnapshot;
-                if (!candidateImages.includes(liveSnapshot)) {
-                  candidateImages.push(liveSnapshot);
-                }
-
-                const siteName = getMeta(['og:site_name', 'application-name', 'publisher']) || parsedTarget.hostname.replace('www.', '');
-                const favicon = `https://www.google.com/s2/favicons?domain=${parsedTarget.hostname}&sz=64`;
-
-                res.setHeader('Content-Type', 'application/json');
-                res.statusCode = 200;
-                res.end(JSON.stringify({
-                  title: title || parsedTarget.hostname,
-                  description,
-                  image: chosenImage,
-                  candidateImages,
-                  siteName,
-                  favicon,
-                  mediaType: 'web',
-                }));
-                return;
               }
             } catch {
               clearTimeout(timeout);
             }
 
-            // Fallback response if fetch fails
-            const liveSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(targetUrl)}?w=800&h=450`;
+            const liveSnapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanTargetUrl)}?w=800&h=450`;
             res.setHeader('Content-Type', 'application/json');
             res.statusCode = 200;
             res.end(JSON.stringify({
@@ -611,8 +804,8 @@ function openGraphScraperPlugin(): Plugin {
               description: 'Archived vault bookmark',
               image: liveSnapshot,
               candidateImages: [liveSnapshot],
-              siteName: parsedTarget.hostname.replace('www.', ''),
-              favicon: `https://www.google.com/s2/favicons?domain=${parsedTarget.hostname}&sz=64`,
+              siteName: parsedTarget.hostname.replace(/^www\./, ''),
+              favicon: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsedTarget.hostname)}&sz=64`,
               mediaType: 'web',
               fallback: true,
             }));

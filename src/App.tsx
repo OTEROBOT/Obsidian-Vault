@@ -75,8 +75,8 @@ import {
   saveItemToSupabase, 
   saveItemsBatchToSupabase,
   deleteItemFromSupabase, 
-  updateItemLikesInSupabase,
-  updateItemViewsInSupabase,
+  incrementItemViewInSupabase,
+  setItemLikeInSupabase,
   mapRowToItem,
   fetchCategoriesFromSupabase,
   saveCategoryToSupabase,
@@ -90,19 +90,19 @@ import {
   saveCommentToSupabase,
   deleteCommentFromSupabase,
   mapRowToComment,
-  fetchUserInteractionsFromSupabase,
-  saveUserInteractionsToSupabase,
-  getUserDataItemId,
+  fetchBookmarksFromSupabase,
+  setBookmarkInSupabase,
+  clearAllBookmarksInSupabase,
   SYSTEM_CONFIG_ITEM_ID,
   SYSTEM_DELETED_ITEMS_ID,
-  VAULT_SYNC_CHANNEL_NAME,
-  vaultBroadcastChannel,
+  subscribeToVaultBroadcast,
   localVaultBroadcast,
   fetchCloudDeletedItemIds,
   recordCloudDeletedItemIds,
   broadcastVaultAction,
   mapSupabaseUserToProfile,
   signOutSupabaseAuth,
+  verifyAdminSession,
   ADMIN_EMAIL
 } from './utils/supabase';
 import { INITIAL_USER, INITIAL_ITEMS } from './data/initialData';
@@ -160,36 +160,35 @@ export default function App() {
 
   // Synchronize liked & bookmarked items whenever user identity or login status changes
   useEffect(() => {
-    // 1. If guest or not logged in: load only guest items
+    // 1. If guest or not logged in: load only local guest likes & bookmarks
     if (!user.isLoggedIn || !user.email) {
-      const guestLikes = new Set(loadUserLikes(user));
-      const guestBookmarks = new Set(loadUserBookmarks(user));
-      setUserLikedItemIds(guestLikes);
-      setUserBookmarkedItemIds(guestBookmarks);
+      setUserLikedItemIds(new Set(loadUserLikes(user)));
+      setUserBookmarkedItemIds(new Set(loadUserBookmarks(user)));
       return;
     }
 
-    // 2. If logged in with an email:
-    // Load local storage strictly for this user email
-    const userLocalLikes = new Set(loadUserLikes(user));
-    const userLocalBookmarks = new Set(loadUserBookmarks(user));
-    setUserLikedItemIds(userLocalLikes);
-    setUserBookmarkedItemIds(userLocalBookmarks);
+    // 2. Logged-in account: load local cache immediately, then sync bookmarks from vault_bookmarks
+    setUserLikedItemIds(new Set(loadUserLikes(user)));
+    setUserBookmarkedItemIds(new Set(loadUserBookmarks(user)));
 
-    // Fetch cloud data for this specific user account
-    fetchUserInteractionsFromSupabase(user.email).then((cloudData) => {
-      if (cloudData) {
-        const cloudLikes = new Set(cloudData.likes || []);
-        const cloudBookmarks = new Set(cloudData.bookmarks || []);
+    const guestBookmarks = loadUserBookmarks(INITIAL_USER);
+    let cancelled = false;
 
-        setUserLikedItemIds(cloudLikes);
-        setUserBookmarkedItemIds(cloudBookmarks);
-        saveUserLikes(user, Array.from(cloudLikes));
-        saveUserBookmarks(user, Array.from(cloudBookmarks));
+    fetchBookmarksFromSupabase(guestBookmarks).then((result) => {
+      if (cancelled || !result) return;
+      const syncedSet = new Set(result.bookmarks);
+      setUserBookmarkedItemIds(syncedSet);
+      saveUserBookmarks(user, Array.from(syncedSet));
+      if (result.migratedGuest && guestBookmarks.length > 0) {
+        saveUserBookmarks(INITIAL_USER, []);
       }
     }).catch((err) => {
-      console.warn('User cloud interactions sync warning:', err);
+      console.warn('Bookmarks cloud sync warning:', err);
     });
+
+    return () => {
+      cancelled = true;
+    };
   }, [user.id, user.email, user.isLoggedIn]);
 
   // Strictly valid recently viewed records where the target item exists in repository
@@ -217,6 +216,13 @@ export default function App() {
       user.email?.toLowerCase().trim() === ADMIN_EMAIL.toLowerCase().trim()
     );
   }, [user]);
+
+  const userRef = useRef(user);
+  const isRealAdminRef = useRef(isRealAdmin);
+  useEffect(() => {
+    userRef.current = user;
+    isRealAdminRef.current = isRealAdmin;
+  }, [user, isRealAdmin]);
 
   // Search & Filter State (Restored from persistent storage)
   const [filters, setFilters] = useState<SearchFilters>(() => {
@@ -318,6 +324,8 @@ export default function App() {
   const handleSyncWithCloud = useCallback(async (manual = false) => {
     setIsCloudSyncing(true);
     try {
+      const canWriteAdmin = isRealAdminRef.current && (await verifyAdminSession());
+
       // 1. Pull cloud tombstones (deleted records from any device)
       const cloudDeleted = await fetchCloudDeletedItemIds();
       if (cloudDeleted && cloudDeleted.length > 0) {
@@ -330,48 +338,36 @@ export default function App() {
         const deletedIds = getDeletedItemIds();
         const validRemote = remoteItems.filter((r) => !deletedIds.has(r.id));
         const pendingIds = getPendingUploadItemIds();
+        const activeUser = userRef.current;
 
-        // Purge any remotely existing items that were marked deleted locally
-        deletedIds.forEach((delId) => {
-          if (remoteItems.some((r) => r.id === delId)) {
-            deleteItemFromSupabase(delId).catch(() => {});
-          }
-        });
+        // Purge any remotely existing items that were marked deleted locally (admin only)
+        if (canWriteAdmin) {
+          deletedIds.forEach((delId) => {
+            if (remoteItems.some((r) => r.id === delId)) {
+              deleteItemFromSupabase(delId).catch(() => {});
+            }
+          });
+        }
 
-        let totalCount = 0;
+        let estimatedCount = validRemote.length;
         setItems((currentLocalItems) => {
           const validLocal = currentLocalItems.filter((loc) => !deletedIds.has(loc.id));
           const remoteMap = new Map(validRemote.map((r) => [r.id, r]));
           const localMap = new Map<string, MediaItem>(validLocal.map((l) => [l.id, l]));
-          const userLikes = new Set(loadUserLikes(user));
+          const userLikes = new Set(loadUserLikes(activeUser));
 
-          // Merge remote items with local items
-          const mergedRemote = validRemote.map((r) => {
-            const local = localMap.get(r.id);
-            const isLiked = userLikes.has(r.id);
-            const mergedLikes = Math.max(r.likesCount || 0, local?.likesCount || 0, isLiked ? 1 : 0);
-            const mergedViews = Math.max(r.viewsCount || 0, local?.viewsCount || 0);
+          // Use server counts as authoritative source of truth
+          const mergedRemote = validRemote.map((r) => ({
+            ...r,
+            likesCount: r.likesCount || 0,
+            viewsCount: r.viewsCount || 0,
+          }));
 
-            if (mergedLikes > (r.likesCount || 0)) {
-              updateItemLikesInSupabase(r.id, mergedLikes).catch(() => {});
-            }
+          // Only upload items that are truly marked as pending local uploads on THIS device (admin only)
+          const localOnly = canWriteAdmin
+            ? validLocal.filter((loc) => pendingIds.has(loc.id) && !remoteMap.has(loc.id))
+            : [];
 
-            return {
-              ...r,
-              likesCount: mergedLikes,
-              viewsCount: mergedViews,
-            };
-          });
-
-          // Only upload items that are truly marked as pending local uploads on THIS device
-          const localOnly = validLocal
-            .filter((loc) => pendingIds.has(loc.id) && !remoteMap.has(loc.id))
-            .map((loc) => ({
-              ...loc,
-              likesCount: Math.max(loc.likesCount || 0, userLikes.has(loc.id) ? 1 : 0),
-            }));
-
-          // Upload pending local items to Supabase
           if (localOnly.length > 0) {
             localOnly.forEach((item) => {
               saveItemToSupabase(item).then((ok) => {
@@ -383,7 +379,6 @@ export default function App() {
             });
           }
 
-          // Clear pending status for any items that are now securely in Supabase
           validRemote.forEach((r) => clearItemPendingUpload(r.id));
           setUnsyncedCount(getPendingUploadItemIds().size);
 
@@ -395,14 +390,15 @@ export default function App() {
 
           const numbered = assignSequentialItemNumbers(combined);
           saveItems(numbered);
-          totalCount = numbered.length;
+          estimatedCount = numbered.length;
           return numbered;
         });
 
         // Also sync categories, tags, and config
-        const [remoteCats, remoteTags] = await Promise.all([
+        const [remoteCats, remoteTags, remoteCfg] = await Promise.all([
           fetchCategoriesFromSupabase(),
           fetchTagsFromSupabase(),
+          fetchConfigFromSupabase(),
         ]);
         if (remoteCats && remoteCats.length > 0) {
           setCategories(remoteCats);
@@ -412,9 +408,16 @@ export default function App() {
           setTags(remoteTags);
           saveTags(remoteTags);
         }
+        if (remoteCfg && Object.keys(remoteCfg).length > 0) {
+          setConfig((currentCfg) => {
+            const merged = { ...currentCfg, ...remoteCfg };
+            saveConfig(merged);
+            return merged;
+          });
+        }
 
         if (manual) {
-          showToast(`☁️ ซิงค์ Cloud สำเร็จ! (${totalCount} รายการ) ข้อมูลบน iPad, PC, มือถือ ตรงกันสมบูรณ์ 100%`);
+          showToast(`☁️ ซิงค์ Cloud สำเร็จ! (${estimatedCount} รายการ) ข้อมูลบน iPad, PC, มือถือ ตรงกันสมบูรณ์ 100%`);
         }
       }
     } catch (e) {
@@ -425,10 +428,24 @@ export default function App() {
     } finally {
       setIsCloudSyncing(false);
     }
-  }, [user]);
+  }, []);
 
-  // Force push ALL items from this device up to Supabase Cloud
+  const handleSyncWithCloudRef = useRef(handleSyncWithCloud);
+  useEffect(() => {
+    handleSyncWithCloudRef.current = handleSyncWithCloud;
+  }, [handleSyncWithCloud]);
+
+  // Force push ALL items from this device up to Supabase Cloud (Admin only)
   const handleForcePushLocalToCloud = useCallback(async () => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
+    const verified = await verifyAdminSession();
+    if (!verified) {
+      showToast('⚠️ กรุณาเข้าสู่ระบบบัญชีแอดมินอีกครั้งก่อนอัปโหลดขึ้น Cloud');
+      return;
+    }
     setIsCloudSyncing(true);
     showToast(`⏳ กำลังอัปโหลดรายการทั้งหมด ${items.length} รายการขึ้น Cloud...`);
     try {
@@ -444,10 +461,14 @@ export default function App() {
     } finally {
       setIsCloudSyncing(false);
     }
-  }, [items]);
+  }, [isRealAdmin, items, t.toasts.permissionDenied]);
 
-  // Import JSON Backup & Push to Cloud
+  // Import JSON Backup & Push to Cloud (Admin only)
   const handleImportBackupJson = useCallback(async (data: { items: MediaItem[]; categories?: Category[]; tags?: Tag[] }) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     if (!data.items || !Array.isArray(data.items)) {
       showToast('⚠️ รูปแบบไฟล์สำรองไม่ถูกต้อง');
       return;
@@ -481,7 +502,7 @@ export default function App() {
     } finally {
       setIsCloudSyncing(false);
     }
-  }, []);
+  }, [isRealAdmin, t.toasts.permissionDenied]);
 
   const handleFilterVpnLinks = () => {
     setFilters((prev) => ({
@@ -500,15 +521,18 @@ export default function App() {
       });
     };
 
+    const handleVisibilityResume = () => {
+      if (!document.hidden) handleTabResume();
+    };
+
     window.addEventListener('focus', handleTabResume, { passive: true });
     window.addEventListener('pageshow', handleTabResume, { passive: true });
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) handleTabResume();
-    }, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibilityResume, { passive: true });
 
     return () => {
       window.removeEventListener('focus', handleTabResume);
       window.removeEventListener('pageshow', handleTabResume);
+      document.removeEventListener('visibilitychange', handleVisibilityResume);
     };
   }, []);
 
@@ -580,53 +604,39 @@ export default function App() {
           const validRemote = remoteItems.filter((r) => !deletedIds.has(r.id));
           const pendingIds = getPendingUploadItemIds();
 
-          // Ensure any deleted items that still exist on Supabase are permanently deleted
-          deletedIds.forEach((delId) => {
-            if (remoteItems.some((r) => r.id === delId)) {
-              deleteItemFromSupabase(delId).catch(() => {});
-            }
-          });
+          // Ensure any deleted items that still exist on Supabase are permanently deleted (admin only)
+          if (isRealAdminRef.current) {
+            verifyAdminSession().then((ok) => {
+              if (!ok) return;
+              deletedIds.forEach((delId) => {
+                if (remoteItems.some((r) => r.id === delId)) {
+                  deleteItemFromSupabase(delId).catch(() => {});
+                }
+              });
+            }).catch(() => {});
+          }
 
           setItems((currentLocalItems) => {
             // Filter local items by deletedIds
             const validLocal = currentLocalItems.filter((loc) => !deletedIds.has(loc.id));
             const remoteMap = new Map(validRemote.map((r) => [r.id, r]));
             const localMap = new Map<string, MediaItem>(validLocal.map((l) => [l.id, l]));
-            const userLikes = new Set(loadUserLikes(user));
+            const userLikes = new Set(loadUserLikes(userRef.current));
 
-            // Merge remote items with local items: KEEP the highest likesCount and viewsCount
-            const mergedRemote = validRemote.map((r) => {
-              const local = localMap.get(r.id);
-              const isLiked = userLikes.has(r.id);
-              const mergedLikes = Math.max(
-                r.likesCount || 0,
-                local?.likesCount || 0,
-                isLiked ? 1 : 0
-              );
-              const mergedViews = Math.max(r.viewsCount || 0, local?.viewsCount || 0);
+            // Use server counts as authoritative source of truth
+            const mergedRemote = validRemote.map((r) => ({
+              ...r,
+              likesCount: r.likesCount || 0,
+              viewsCount: r.viewsCount || 0,
+            }));
 
-              // If local had more likes than Supabase, update Supabase
-              if (mergedLikes > (r.likesCount || 0)) {
-                updateItemLikesInSupabase(r.id, mergedLikes).catch(() => {});
-              }
-
-              return {
-                ...r,
-                likesCount: mergedLikes,
-                viewsCount: mergedViews,
-              };
-            });
-
-            // Only consider items that are truly marked as pending local uploads on THIS device
-            const localOnly = validLocal
-              .filter((loc) => pendingIds.has(loc.id) && !remoteMap.has(loc.id))
-              .map((loc) => ({
-                ...loc,
-                likesCount: Math.max(loc.likesCount || 0, userLikes.has(loc.id) ? 1 : 0),
-              }));
+            // Only consider items that are truly marked as pending local uploads on THIS device (admin only)
+            const localOnly = isRealAdminRef.current
+              ? validLocal.filter((loc) => pendingIds.has(loc.id) && !remoteMap.has(loc.id))
+              : [];
 
             // Automatically sync any custom local-only items up to Supabase
-            if (localOnly.length > 0) {
+            if (localOnly.length > 0 && isRealAdminRef.current) {
               localOnly.forEach((item) => {
                 saveItemToSupabase(item).then((ok) => {
                   if (ok) {
@@ -693,12 +703,14 @@ export default function App() {
           const deletedCats = getDeletedCategoryIds();
           const validRemote = remoteCats.filter((c) => !deletedCats.has(c.id));
 
-          // Ensure any locally deleted categories that still exist in Supabase are purged
-          deletedCats.forEach((delId) => {
-            if (remoteCats.some((c) => c.id === delId)) {
-              deleteCategoryFromSupabase(delId).catch(() => {});
-            }
-          });
+          // Ensure any locally deleted categories that still exist in Supabase are purged (admin only)
+          if (isRealAdminRef.current) {
+            deletedCats.forEach((delId) => {
+              if (remoteCats.some((c) => c.id === delId)) {
+                deleteCategoryFromSupabase(delId).catch(() => {});
+              }
+            });
+          }
 
           // Supabase is authoritative: never re-upload localOnly back to Supabase
           setCategories(validRemote);
@@ -714,12 +726,14 @@ export default function App() {
           const deletedTags = getDeletedTagIds();
           const validRemote = remoteTags.filter((t) => !deletedTags.has(t.id));
 
-          // Ensure any locally deleted tags that still exist in Supabase are purged
-          deletedTags.forEach((delId) => {
-            if (remoteTags.some((t) => t.id === delId)) {
-              deleteTagFromSupabase(delId).catch(() => {});
-            }
-          });
+          // Ensure any locally deleted tags that still exist in Supabase are purged (admin only)
+          if (isRealAdminRef.current) {
+            deletedTags.forEach((delId) => {
+              if (remoteTags.some((t) => t.id === delId)) {
+                deleteTagFromSupabase(delId).catch(() => {});
+              }
+            });
+          }
 
           // Supabase is authoritative: never re-upload localOnly back to Supabase
           setTags(validRemote);
@@ -737,12 +751,12 @@ export default function App() {
             saveConfig(merged);
             return merged;
           });
-        } else {
-          // If remote cloud has no config yet, but this device (e.g. PC admin) has custom slides or settings,
-          // push to Supabase immediately so other devices (e.g. iPad) can receive it!
+        } else if (isRealAdminRef.current) {
           const localStored = loadConfig();
           if (localStored && (localStored.bannerSlides?.length || localStored.bannerBgUrl || localStored.bannerSubtitle)) {
-            saveConfigToSupabase(localStored).catch(() => {});
+            verifyAdminSession().then((ok) => {
+              if (ok) saveConfigToSupabase(localStored).catch(() => {});
+            }).catch(() => {});
           }
         }
       })
@@ -762,12 +776,6 @@ export default function App() {
             saveComments(merged);
             return merged;
           });
-        } else {
-          // If Supabase has no comments yet, push any local comments to Supabase
-          const localStored = loadComments();
-          if (localStored && localStored.length > 0) {
-            localStored.forEach((c) => saveCommentToSupabase(c).catch(() => {}));
-          }
         }
       })
       .catch((err) => console.warn('Comments fetch warning:', err));
@@ -797,22 +805,8 @@ export default function App() {
               console.warn('Realtime config parse error:', err);
             }
           } else if (newRow && typeof newRow.id === 'string' && newRow.id.startsWith('user_data_')) {
-            try {
-              if (newRow.description) {
-                const parsed = JSON.parse(newRow.description);
-                const currentUserDataId = user.email ? getUserDataItemId(user.email) : '';
-                if (newRow.id === currentUserDataId && parsed) {
-                  const cloudLikes = new Set<string>(parsed.likes || []);
-                  const cloudBookmarks = new Set<string>(parsed.bookmarks || []);
-                  setUserLikedItemIds(cloudLikes);
-                  setUserBookmarkedItemIds(cloudBookmarks);
-                  saveUserLikes(user, Array.from(cloudLikes));
-                  saveUserBookmarks(user, Array.from(cloudBookmarks));
-                }
-              }
-            } catch (err) {
-              console.warn('Realtime user data parse error:', err);
-            }
+            // Legacy user_data_ rows ignored; bookmarks now use vault_bookmarks
+            return;
           } else if (newRow && newRow.id === SYSTEM_DELETED_ITEMS_ID) {
             try {
               if (newRow.description) {
@@ -978,14 +972,10 @@ export default function App() {
       }
     };
 
-    // A. Listen via Supabase Realtime Broadcast (PC <-> iPad <-> Mobile)
-    vaultBroadcastChannel.on(
-      'broadcast',
-      { event: 'vault_sync' },
-      (e) => {
-        handleIncomingSync(e.payload);
-      }
-    );
+    // A. Listen via Supabase Realtime Broadcast (single deduplicated binding)
+    const unsubscribeBroadcast = subscribeToVaultBroadcast((payload) => {
+      handleIncomingSync(payload);
+    });
 
     // B. Listen via Browser BroadcastChannel (Instant sync across tabs in Chrome / Brave / Safari)
     if (localVaultBroadcast) {
@@ -997,11 +987,11 @@ export default function App() {
     // 7. Auto re-validate on Tab Focus / iPad screen wakeup
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        handleSyncWithCloud(false);
+        handleSyncWithCloudRef.current(false);
       }
     };
     const handleWindowFocus = () => {
-      handleSyncWithCloud(false);
+      handleSyncWithCloudRef.current(false);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1010,11 +1000,15 @@ export default function App() {
     // 8. 15-second heartbeat sync for background updates (impervious to shield blocks)
     const syncInterval = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        handleSyncWithCloud(false);
+        handleSyncWithCloudRef.current(false);
       }
     }, 15000);
 
     return () => {
+      unsubscribeBroadcast();
+      if (localVaultBroadcast) {
+        localVaultBroadcast.onmessage = null;
+      }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleWindowFocus);
       clearInterval(syncInterval);
@@ -1250,20 +1244,27 @@ export default function App() {
     const updatedRecords = recordRecentlyViewed(item.id);
     setRecentRecords(updatedRecords);
 
-    // 2. Increment local item viewsCount
-    const newViewsCount = (item.viewsCount || 0) + 1;
-    setItems((prevItems) => {
-      const updated = prevItems.map((i) =>
-        i.id === item.id ? { ...i, viewsCount: newViewsCount } : i
-      );
-      saveItems(updated);
-      return updated;
-    });
+    // 2. Increment via Supabase RPC (deduplicated per tab/session) and sync authoritative server count
+    const currentViews = item.viewsCount || 0;
+    incrementItemViewInSupabase(item.id).then((serverViews) => {
+      if (typeof serverViews === 'number') {
+        setItems((prevItems) => {
+          const updated = prevItems.map((i) =>
+            i.id === item.id ? { ...i, viewsCount: serverViews } : i
+          );
+          saveItems(updated);
+          return updated;
+        });
+        setPreviewItem((prev) => {
+          if (!prev || prev.id !== item.id) return prev;
+          const merged = { ...prev, viewsCount: serverViews };
+          saveReadingPost(merged);
+          return merged;
+        });
+      }
+    }).catch(() => {});
 
-    // 3. Patch view count directly to Supabase Cloud
-    updateItemViewsInSupabase(item.id, newViewsCount).catch(() => {});
-
-    return newViewsCount;
+    return currentViews;
   }, []);
 
   const handleOpenPreview = useCallback((item: MediaItem) => {
@@ -1278,111 +1279,127 @@ export default function App() {
     } catch {}
   }, [handleRecordView]);
 
-  // 1 Account = 1 Like Toggle System (Click to like, click again to remove like)
+  // 1 Account / Guest Browser = 1 Like Toggle System (via Supabase set_vault_like RPC)
   const handleLikeItem = useCallback((itemId: string) => {
-    setUserLikedItemIds((prevSet) => {
-      const isCurrentlyLiked = prevSet.has(itemId);
-      const nextLikesSet = new Set<string>(prevSet);
+    const isCurrentlyLiked = userLikedItemIds.has(itemId);
+    const nextLiked = !isCurrentlyLiked;
+    const prevLikesSet = new Set<string>(userLikedItemIds);
+    const nextLikesSet = new Set<string>(userLikedItemIds);
 
-      if (isCurrentlyLiked) {
-        nextLikesSet.delete(itemId);
-        showToast('🤍 ยกเลิกการถูกใจแล้ว (-1)');
-      } else {
-        nextLikesSet.add(itemId);
-        showToast('❤️ กดถูกใจรายการแล้ว (+1)');
-      }
+    if (nextLiked) {
+      nextLikesSet.add(itemId);
+      showToast('❤️ กดถูกใจรายการแล้ว (+1)');
+    } else {
+      nextLikesSet.delete(itemId);
+      showToast('🤍 ยกเลิกการถูกใจแล้ว (-1)');
+    }
 
-      saveUserLikes(user, Array.from(nextLikesSet));
+    setUserLikedItemIds(nextLikesSet);
+    saveUserLikes(user, Array.from(nextLikesSet));
 
-      // Sync user profile likes & bookmarks to Supabase Cloud immediately
-      if (user.isLoggedIn && user.email) {
-        saveUserInteractionsToSupabase(
-          user.email,
-          Array.from(nextLikesSet),
-          Array.from(userBookmarkedItemIds)
-        ).catch((e) => console.warn('Supabase cloud likes sync error:', e));
-      }
+    const targetItem = items.find((i) => i.id === itemId);
+    const previousCount = targetItem?.likesCount || 0;
+    const optimisticCount = nextLiked
+      ? Math.max(1, previousCount + 1)
+      : Math.max(0, previousCount - 1);
 
-      // Calculate the exact target likes count deterministically
-      setItems((prevItems) => {
-        let finalLikesCount = 0;
-        const updated = prevItems.map((i) => {
-          if (i.id === itemId) {
-            const currentCount = i.likesCount || 0;
-            finalLikesCount = isCurrentlyLiked 
-              ? Math.max(0, currentCount - 1)
-              : Math.max(1, currentCount + 1);
-            return { ...i, likesCount: finalLikesCount };
-          }
-          return i;
-        });
-
-        saveItems(updated);
-
-        // Sync likes count directly to Supabase Cloud with guaranteed count
-        updateItemLikesInSupabase(itemId, finalLikesCount).catch((e) => {
-          console.warn('Supabase likes count update notice:', e);
-        });
-
-        return updated;
-      });
-
-      // Update active modal preview item if open
-      setPreviewItem((prev) => {
-        if (!prev || prev.id !== itemId) return prev;
-        const currentCount = prev.likesCount || 0;
-        const nextCount = isCurrentlyLiked ? Math.max(0, currentCount - 1) : Math.max(1, currentCount + 1);
-        return { ...prev, likesCount: nextCount };
-      });
-
-      return nextLikesSet;
+    setItems((prevItems) => {
+      const updated = prevItems.map((i) =>
+        i.id === itemId ? { ...i, likesCount: optimisticCount } : i
+      );
+      saveItems(updated);
+      return updated;
     });
-  }, [user]);
 
-  // Toggle Bookmark Handler (Add/Remove from user's personal bookmarks)
+    setPreviewItem((prev) => {
+      if (!prev || prev.id !== itemId) return prev;
+      return { ...prev, likesCount: optimisticCount };
+    });
+
+    setItemLikeInSupabase(itemId, nextLiked).then((serverCount) => {
+      if (typeof serverCount === 'number') {
+        setItems((prevItems) => {
+          const updated = prevItems.map((i) =>
+            i.id === itemId ? { ...i, likesCount: serverCount } : i
+          );
+          saveItems(updated);
+          return updated;
+        });
+        setPreviewItem((prev) => {
+          if (!prev || prev.id !== itemId) return prev;
+          return { ...prev, likesCount: serverCount };
+        });
+      } else {
+        // Roll back optimistic toggle if RPC failed
+        setUserLikedItemIds(prevLikesSet);
+        saveUserLikes(user, Array.from(prevLikesSet));
+        setItems((prevItems) => {
+          const reverted = prevItems.map((i) =>
+            i.id === itemId ? { ...i, likesCount: previousCount } : i
+          );
+          saveItems(reverted);
+          return reverted;
+        });
+        setPreviewItem((prev) => {
+          if (!prev || prev.id !== itemId) return prev;
+          return { ...prev, likesCount: previousCount };
+        });
+        showToast('⚠️ ไม่สามารถอัปเดตยอดไลก์ได้ กรุณาลองใหม่อีกครั้ง');
+      }
+    }).catch((e) => {
+      console.warn('Supabase likes count update notice:', e);
+    });
+  }, [user, items, userLikedItemIds]);
+
+  // Toggle Bookmark Handler (Logged-in -> public.vault_bookmarks, Guest -> localStorage)
   const handleToggleBookmark = useCallback((itemId: string) => {
-    setUserBookmarkedItemIds((prev) => {
-      const isBookmarked = prev.has(itemId);
-      const nextSet = new Set<string>(prev);
-      if (isBookmarked) {
-        nextSet.delete(itemId);
-        showToast('🔖 ยกเลิกการบุ๊กมาร์กแล้ว');
-      } else {
-        nextSet.add(itemId);
-        showToast('🔖 บันทึกลงบุ๊กมาร์กเรียบร้อยแล้ว');
-      }
-      saveUserBookmarks(user, Array.from(nextSet));
+    const isBookmarked = userBookmarkedItemIds.has(itemId);
+    const nextSaved = !isBookmarked;
+    const prevSet = new Set<string>(userBookmarkedItemIds);
+    const nextSet = new Set<string>(userBookmarkedItemIds);
+    if (nextSaved) {
+      nextSet.add(itemId);
+      showToast('🔖 บันทึกลงบุ๊กมาร์กเรียบร้อยแล้ว');
+    } else {
+      nextSet.delete(itemId);
+      showToast('🔖 ยกเลิกการบุ๊กมาร์กแล้ว');
+    }
 
-      // Sync user profile likes & bookmarks to Supabase Cloud immediately
-      if (user.isLoggedIn && user.email) {
-        saveUserInteractionsToSupabase(
-          user.email,
-          Array.from(userLikedItemIds),
-          Array.from(nextSet)
-        ).catch((e) => console.warn('Supabase cloud bookmarks sync error:', e));
-      }
+    setUserBookmarkedItemIds(nextSet);
+    saveUserBookmarks(user, Array.from(nextSet));
 
-      return nextSet;
-    });
-  }, [user, userLikedItemIds]);
+    if (user.isLoggedIn) {
+      setBookmarkInSupabase(itemId, nextSaved).then((ok) => {
+        if (!ok) {
+          setUserBookmarkedItemIds(prevSet);
+          saveUserBookmarks(user, Array.from(prevSet));
+          showToast('⚠️ บันทึกบุ๊กมาร์กขึ้น Cloud ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+        }
+      }).catch((e) => console.warn('Supabase cloud bookmarks sync error:', e));
+    }
+  }, [user, userBookmarkedItemIds]);
 
   const handleClearAllUserLikes = useCallback(() => {
     setUserLikedItemIds(new Set());
     saveUserLikes(user, []);
-    if (user.isLoggedIn && user.email) {
-      saveUserInteractionsToSupabase(user.email, [], Array.from(userBookmarkedItemIds)).catch(() => {});
-    }
-    showToast('ล้างรายการถูกใจทั้งหมดของบัญชีนี้เรียบร้อยแล้ว');
-  }, [user, userBookmarkedItemIds]);
+    showToast('ล้างรายการถูกใจที่จำไว้ในเครื่องนี้เรียบร้อยแล้ว');
+  }, [user]);
 
   const handleClearAllUserBookmarks = useCallback(() => {
+    const prevSet = new Set<string>(userBookmarkedItemIds);
     setUserBookmarkedItemIds(new Set());
     saveUserBookmarks(user, []);
-    if (user.isLoggedIn && user.email) {
-      saveUserInteractionsToSupabase(user.email, Array.from(userLikedItemIds), []).catch(() => {});
+    if (user.isLoggedIn) {
+      clearAllBookmarksInSupabase().then((ok) => {
+        if (!ok) {
+          setUserBookmarkedItemIds(prevSet);
+          saveUserBookmarks(user, Array.from(prevSet));
+          showToast('⚠️ ล้างบุ๊กมาร์กบน Cloud ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+        }
+      }).catch(() => {});
     }
     showToast('ล้างรายการบุ๊กมาร์กทั้งหมดของบัญชีนี้เรียบร้อยแล้ว');
-  }, [user, userLikedItemIds]);
+  }, [user, userBookmarkedItemIds]);
 
   // Stable handlers for editing and tags to ensure MediaCard memoization
   const handleEditItem = useCallback((it: MediaItem) => {
@@ -1421,15 +1438,24 @@ export default function App() {
       showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
       return;
     }
+    const target = items.find((i) => i.id === itemId);
+    if (!target) return;
+    const updatedItem: MediaItem = {
+      ...target,
+      isPinned: !target.isPinned,
+      updatedAt: new Date().toISOString(),
+    };
     setItems((prevItems) => {
       const updated = prevItems.map((i) =>
-        i.id === itemId ? { ...i, isPinned: !i.isPinned } : i
+        i.id === itemId ? updatedItem : i
       );
       saveItems(updated);
       return updated;
     });
+    saveItemToSupabase(updatedItem).catch((e) => console.warn('Supabase pin sync notice:', e));
+    broadcastVaultAction('save_item', { item: updatedItem });
     showToast(t.toasts.pinUpdated);
-  }, [isRealAdmin, t.toasts.permissionDenied, t.toasts.pinUpdated]);
+  }, [isRealAdmin, items, t.toasts.permissionDenied, t.toasts.pinUpdated]);
 
   const handleDeleteItem = useCallback((itemId: string) => {
     if (!isRealAdmin) {
@@ -1450,6 +1476,10 @@ export default function App() {
   }, [isRealAdmin, t.toasts.permissionDenied, t.toasts.entryRemoved]);
 
   const handleBatchUpdateItems = useCallback((updatedItems: MediaItem[], deletedItemIds: string[]) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const deletedSet = new Set(deletedItemIds);
     batchMarkItemsAsDeleted(deletedItemIds);
     recordCloudDeletedItemIds(deletedItemIds).catch((e) => console.warn('Cloud tombstone error:', e));
@@ -1489,7 +1519,7 @@ export default function App() {
     });
 
     showToast('⚡ จัดการและหลอมรวมข้อมูลลิงก์ซ้ำสำเร็จแล้ว (ซิงค์ทุกอุปกรณ์ทันที)');
-  }, []);
+  }, [isRealAdmin, t.toasts.permissionDenied]);
 
   const handleSaveLink = (data: Partial<MediaItem>) => {
     if (!isRealAdmin) {
@@ -1564,26 +1594,48 @@ export default function App() {
   };
 
   const handleAddComment = (itemId: string, content: string, guestNickname?: string) => {
+    if (!user.isLoggedIn && config.allowGuestComments === false) {
+      showToast('กรุณาเข้าสู่ระบบก่อนแสดงความคิดเห็น');
+      setIsAuthOpen(true);
+      return;
+    }
+
+    const commentId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `cmt-${Date.now()}`;
+
     const newComment: Comment = {
-      id: `cmt-${Date.now()}`,
+      id: commentId,
       itemId,
       authorName: user.isLoggedIn ? user.name : (guestNickname || 'Guest Explorer'),
-      authorAvatar: user.isLoggedIn ? user.avatar : `https://api.dicebear.com/7.x/bottts/svg?seed=${guestNickname || 'Guest'}`,
+      authorAvatar: user.isLoggedIn ? user.avatar : `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(guestNickname || 'Guest')}`,
       authorEmail: user.isLoggedIn ? user.email : undefined,
-      isGoogleUser: user.isLoggedIn && user.email.includes('@gmail.com'),
+      isGoogleUser: Boolean(user.isLoggedIn && user.isGoogleAuth),
       isAdmin: isRealAdmin,
       content,
       createdAt: new Date().toISOString(),
       likes: 0,
     };
 
+    const previousComments = comments;
     const updated = [newComment, ...comments];
     setComments(updated);
     saveComments(updated);
-    saveCommentToSupabase(newComment).catch((err) => {
+    saveCommentToSupabase(newComment).then((res) => {
+      if (res.success) {
+        showToast(t.toasts.commentPublished);
+      } else {
+        setComments(previousComments);
+        saveComments(previousComments);
+        showToast('⚠️ ส่งความคิดเห็นไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+      }
+    }).catch((err) => {
       console.warn('Supabase comment insert notice:', err);
+      setComments(previousComments);
+      saveComments(previousComments);
+      showToast('⚠️ ส่งความคิดเห็นไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
     });
-    showToast(t.toasts.commentPublished);
   };
 
   const handleDeleteComment = (commentId: string) => {
@@ -1599,16 +1651,30 @@ export default function App() {
       return;
     }
 
+    const previousComments = comments;
     const updated = comments.filter((c) => c.id !== commentId);
     setComments(updated);
     saveComments(updated);
-    deleteCommentFromSupabase(commentId).catch((err) => {
+    deleteCommentFromSupabase(commentId).then((ok) => {
+      if (ok) {
+        showToast(t.toasts.commentDeleted);
+      } else {
+        setComments(previousComments);
+        saveComments(previousComments);
+        showToast('⚠️ ลบความคิดเห็นไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+      }
+    }).catch((err) => {
       console.warn('Supabase comment delete notice:', err);
+      setComments(previousComments);
+      saveComments(previousComments);
     });
-    showToast(t.toasts.commentDeleted);
   };
 
   const handleAddCategory = (catData: Omit<Category, 'id'>) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const newCategory: Category = {
       ...catData,
       id: `cat-${Date.now()}`,
@@ -1621,6 +1687,10 @@ export default function App() {
   };
 
   const handleUpdateCategory = (cat: Category) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const updated = categories.map((c) => (c.id === cat.id ? cat : c));
     setCategories(updated);
     saveCategories(updated);
@@ -1629,6 +1699,10 @@ export default function App() {
   };
 
   const handleDeleteCategory = (catId: string) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     if (catId === 'cat-all') {
       showToast('Default category cannot be removed');
       return;
@@ -1645,6 +1719,10 @@ export default function App() {
   };
 
   const handleAddTag = (tagData: Omit<Tag, 'id'>) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const newTag: Tag = {
       ...tagData,
       id: `tag-${Date.now()}`,
@@ -1657,6 +1735,10 @@ export default function App() {
   };
 
   const handleUpdateTag = (tag: Tag) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const updated = tags.map((t) => (t.id === tag.id ? tag : t));
     setTags(updated);
     saveTags(updated);
@@ -1665,6 +1747,10 @@ export default function App() {
   };
 
   const handleDeleteTag = (tagId: string) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     markTagAsDeleted(tagId);
     const targetTag = tags.find((t) => t.id === tagId);
     const updated = tags.filter((t) => t.id !== tagId);
@@ -1678,8 +1764,13 @@ export default function App() {
   };
 
   const handleSaveConfig = async (newConfig: SystemConfig) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     setConfig(newConfig);
     saveConfig(newConfig);
+    broadcastVaultAction('config_update', { config: newConfig });
     showToast('กำลังบันทึกและซิงค์ข้อมูลขึ้น Cloud...');
     try {
       const ok = await saveConfigToSupabase(newConfig);
@@ -1694,6 +1785,10 @@ export default function App() {
   };
 
   const handleUpdateSlidePosition = (slideId: string, posX: number, posY: number, scale?: number) => {
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
+    }
     const currentSlides = config.bannerSlides && config.bannerSlides.length > 0
       ? config.bannerSlides
       : [
@@ -1729,19 +1824,20 @@ export default function App() {
     };
 
     handleSaveConfig(updatedConfig);
-    showToast('บันทึกตำแหน่งจัดวางภาพเรียบร้อยแล้ว (Slide Position Saved)');
   };
 
   const handleResetSampleData = () => {
-    if (window.confirm('Reset all vault links, categories and comments to initial defaults?')) {
-      resetAllData();
-      setItems(loadItems());
-      setCategories(loadCategories());
-      setTags(loadTags());
-      setComments(loadComments());
-      setConfig(loadConfig());
-      showToast('Vault restored to default showcase state');
+    if (!isRealAdmin) {
+      showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+      return;
     }
+    resetAllData();
+    setItems(loadItems());
+    setCategories(loadCategories());
+    setTags(loadTags());
+    setComments(loadComments());
+    setConfig(loadConfig());
+    showToast('Vault restored to default showcase state');
   };
 
   const handleLogin = (newUser: UserProfile) => {
@@ -1826,9 +1922,21 @@ export default function App() {
           }
         }}
         onOpenRecent={() => setIsRecentOpen(true)}
-        onOpenDuplicateChecker={() => setIsDuplicateCheckerOpen(true)}
+        onOpenDuplicateChecker={() => {
+          if (isRealAdmin) {
+            setIsDuplicateCheckerOpen(true);
+          } else {
+            showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+          }
+        }}
         onOpenVpnGuide={() => setIsVpnGuideOpen(true)}
-        onOpenAiCategory={() => setIsAiCategoryModalOpen(true)}
+        onOpenAiCategory={() => {
+          if (isRealAdmin) {
+            setIsAiCategoryModalOpen(true);
+          } else {
+            showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+          }
+        }}
         misclassifiedCategoryCount={categoryHealthReport.misclassifiedCount}
         onSyncCloud={() => handleSyncWithCloud(true)}
         isCloudSyncing={isCloudSyncing}
@@ -1843,7 +1951,7 @@ export default function App() {
       />
 
       {/* Main Container Area - Responsive for Mobile, Tablet, Laptop, Desktop, and Smart TVs */}
-      <main className="flex-1 w-full max-w-7xl 2xl:max-w-[1700px] 3xl:max-w-[2000px] mx-auto px-2.5 sm:px-6 lg:px-8 py-3.5 sm:py-6 space-y-3.5 sm:space-y-6 pb-28 sm:pb-24 lg:pb-8 overflow-x-hidden">
+      <main className="flex-1 w-full max-w-7xl 2xl:max-w-[1700px] 3xl:max-w-[2000px] mx-auto px-2.5 sm:px-6 lg:px-8 pt-20 sm:pt-24 pb-28 sm:pb-24 lg:pb-8 space-y-3.5 sm:space-y-6 overflow-x-hidden">
         
         {/* Top Hero Banner Slider with Free Mouse Drag Repositioning & Smooth Transitions */}
         {config.showBanner !== false && (
@@ -2115,9 +2223,21 @@ export default function App() {
           }
         }}
         onOpenRecent={() => setIsRecentOpen(true)}
-        onOpenDuplicateChecker={() => setIsDuplicateCheckerOpen(true)}
+        onOpenDuplicateChecker={() => {
+          if (isRealAdmin) {
+            setIsDuplicateCheckerOpen(true);
+          } else {
+            showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+          }
+        }}
         onOpenVpnGuide={() => setIsVpnGuideOpen(true)}
-        onOpenAiCategory={() => setIsAiCategoryModalOpen(true)}
+        onOpenAiCategory={() => {
+          if (isRealAdmin) {
+            setIsAiCategoryModalOpen(true);
+          } else {
+            showToast(`${t.toasts.permissionDenied} (${ADMIN_EMAIL})`);
+          }
+        }}
         misclassifiedCategoryCount={categoryHealthReport.misclassifiedCount}
         onSyncCloud={() => handleSyncWithCloud(true)}
         isCloudSyncing={isCloudSyncing}
@@ -2212,8 +2332,8 @@ export default function App() {
           />
         )}
 
-        {/* Dedicated Duplicate Links Inspector & Auto-Resolution Modal */}
-        {isDuplicateCheckerOpen && (
+        {/* Dedicated Duplicate Links Inspector & Auto-Resolution Modal (Admin only) */}
+        {isDuplicateCheckerOpen && isRealAdmin && (
           <div 
             className="fixed inset-0 z-[65] flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/85 backdrop-blur-md overflow-y-auto"
             onClick={() => setIsDuplicateCheckerOpen(false)}
@@ -2248,8 +2368,8 @@ export default function App() {
           />
         )}
 
-        {/* AI Auto-Categorize Modal (Audit & Fix Misclassified Links) */}
-        {isAiCategoryModalOpen && (
+        {/* AI Auto-Categorize Modal (Admin only) */}
+        {isAiCategoryModalOpen && isRealAdmin && (
           <React.Suspense fallback={null}>
             <AiCategoryModal
               isOpen={isAiCategoryModalOpen}

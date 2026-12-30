@@ -26,6 +26,7 @@ import { useTranslation } from '../context/LanguageContext';
 import { getDomainFromUrl, safeConfirm } from '../utils/storage';
 import { ADMIN_EMAIL } from '../utils/supabase';
 import { isPixiv, isTwitterOrX, getSafeImageUrl, getPixivIllustId } from '../utils/mediaProxy';
+import { getSafeExternalUrl } from '../utils/urlParser';
 import { decodeHtmlEntities } from '../utils/text';
 import { checkRequiresJapanVpn } from '../utils/vpnDetector';
 import { OptimizedImage } from './OptimizedImage';
@@ -543,7 +544,7 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
             {/* Direct External Link */}
             <a
-              href={item.url}
+              href={getSafeExternalUrl(item.url)}
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => {

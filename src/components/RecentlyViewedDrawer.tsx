@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { RecentlyViewedRecord, getDomainFromUrl } from '../utils/storage';
+import { getSafeExternalUrl } from '../utils/urlParser';
 import { useTranslation } from '../context/LanguageContext';
 
 interface RecentlyViewedDrawerProps {
@@ -263,7 +264,7 @@ export const RecentlyViewedDrawer: React.FC<RecentlyViewedDrawerProps> = ({
                 <div className="flex flex-col items-center gap-1 shrink-0 pt-0.5">
                   {/* External Visit */}
                   <a
-                    href={item.url}
+                    href={getSafeExternalUrl(item.url)}
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => {

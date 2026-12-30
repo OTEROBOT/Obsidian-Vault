@@ -31,6 +31,7 @@ import {
   DeduplicationStrategy 
 } from '../utils/duplicateDetector';
 import { decodeHtmlEntities } from '../utils/text';
+import { safeConfirm } from '../utils/storage';
 
 interface DuplicateLinkManagerProps {
   items: MediaItem[];
@@ -133,7 +134,7 @@ export const DuplicateLinkManager: React.FC<DuplicateLinkManagerProps> = ({
     const itemToDelete = cluster.items.find((it) => it.id === itemId);
     if (!itemToDelete) return;
 
-    if (!window.confirm(`คุณแน่ใจหรือไม่ว่าต้องการลบโพสต์ #${itemToDelete.itemNumber || 1} "${decodeHtmlEntities(itemToDelete.title)}"?`)) {
+    if (!safeConfirm(`คุณแน่ใจหรือไม่ว่าต้องการลบโพสต์ #${itemToDelete.itemNumber || 1} "${decodeHtmlEntities(itemToDelete.title)}"?`)) {
       return;
     }
 
@@ -165,7 +166,8 @@ export const DuplicateLinkManager: React.FC<DuplicateLinkManagerProps> = ({
       setTimeout(() => setActionSuccessMessage(null), 5000);
     } catch (err) {
       console.error('Failed to auto resolve duplicates:', err);
-      alert('เกิดข้อผิดพลาดในการรวมลิงก์ซ้ำ');
+      setActionSuccessMessage('⚠️ เกิดข้อผิดพลาดในการรวมลิงก์ซ้ำ กรุณาลองใหม่อีกครั้ง');
+      setTimeout(() => setActionSuccessMessage(null), 4000);
     } finally {
       setIsProcessing(false);
     }

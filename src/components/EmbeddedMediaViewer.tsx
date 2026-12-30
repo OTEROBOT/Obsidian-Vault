@@ -34,6 +34,7 @@ import { useTranslation } from '../context/LanguageContext';
 import { getDomainFromUrl } from '../utils/storage';
 import { ADMIN_EMAIL } from '../utils/supabase';
 import { isTwitterOrX, isPixiv, getSafeImageUrl } from '../utils/mediaProxy';
+import { getSafeExternalUrl } from '../utils/urlParser';
 import { decodeHtmlEntities } from '../utils/text';
 import { findRelatedPosts, RelatedPostMatch } from '../utils/duplicateDetector';
 import { checkRequiresJapanVpn } from '../utils/vpnDetector';
@@ -192,7 +193,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
   // Render the specific media player based on embedType or mediaType
   const renderMediaContent = () => {
     // 1. YouTube Embed
-    if (item.embedType === 'youtube' && item.embedId) {
+    if (item.embedType === 'youtube' && item.embedId && /^[a-zA-Z0-9_-]{11}$/.test(item.embedId)) {
       return (
         <div className="relative aspect-video w-full rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/10 gpu-layer">
           <iframe
@@ -419,7 +420,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
 
               {/* Direct Open Button in header */}
               <a
-                href={item.url}
+                href={getSafeExternalUrl(item.url)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 transition-all hover:scale-105 active:scale-95"
@@ -472,7 +473,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
                 <iframe
                   key={iframeKey}
                   ref={webIframeRef}
-                  src={item.url}
+                  src={getSafeExternalUrl(item.url) === '#' ? 'about:blank' : getSafeExternalUrl(item.url)}
                   title={item.title}
                   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
                   onLoad={() => setIframeLoading(false)}
@@ -509,7 +510,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
                 </button>
 
                 <a
-                  href={item.url}
+                  href={getSafeExternalUrl(item.url)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 md:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-cyan-400 to-teal-400 text-slate-950 hover:from-cyan-300 hover:to-teal-300 transition-all shadow-[0_0_20px_rgba(6,182,212,0.3)] active:scale-95 touch-target font-display tracking-wider"
@@ -593,7 +594,7 @@ export const EmbeddedMediaViewer: React.FC<EmbeddedMediaViewerProps> = ({
             </button>
 
             <a
-              href={item.url}
+              href={getSafeExternalUrl(item.url)}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center gap-1 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl text-xs font-medium bg-white/5 text-slate-300 hover:text-white hover:bg-white/10 border border-white/10 transition-colors touch-target"

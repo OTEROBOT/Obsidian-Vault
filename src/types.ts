@@ -74,6 +74,7 @@ export interface UserProfile {
   avatar: string;
   role: 'admin' | 'user' | 'guest';
   isLoggedIn: boolean;
+  isGoogleAuth?: boolean;
 }
 
 export interface SearchFilters {
