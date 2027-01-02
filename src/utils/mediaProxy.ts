@@ -1,6 +1,7 @@
 /**
- * Helper utilities for media detection, HTTPS upgrades, DLsite/Pixiv/nhentai
- * cover resolution, and ordered fallback candidate lists.
+ * Helper utilities for media detection, HTML entity decoding in URLs,
+ * HTTPS upgrades, DLsite/Pixiv/nhentai/X cover resolution, and ordered
+ * fallback candidate lists.
  */
 
 export const MSHOTS_BLOCKED_DOMAINS = [
@@ -24,6 +25,8 @@ export const MSHOTS_BLOCKED_DOMAINS = [
   'dmm.co.jp',
   'fanza.co.jp',
   'hentaithai.net',
+  'x.com',
+  'twitter.com',
 ];
 
 const KNOWN_HTTPS_IMAGE_HOSTS = [
@@ -39,7 +42,37 @@ const KNOWN_HTTPS_IMAGE_HOSTS = [
   'patreon.com',
   'ci-en.jp',
   'hentaithai.net',
+  'unavatar.io',
 ];
+
+const X_RESERVED_PATHS = new Set([
+  'home',
+  'explore',
+  'notifications',
+  'messages',
+  'i',
+  'hashtag',
+  'search',
+  'intent',
+  'settings',
+  'compose',
+  'login',
+  'signup',
+  'share',
+  'tos',
+  'privacy',
+]);
+
+export const X_DEFAULT_OG_IMAGE = 'https://abs.twimg.com/x-web/assets/og/default-og.a2e144f0cf66.jpg';
+
+export const decodeUrlEntities = (url: string | null | undefined): string => {
+  if (!url) return '';
+  return url
+    .trim()
+    .replace(/&amp;/gi, '&')
+    .replace(/&#38;/g, '&')
+    .replace(/&#x26;/gi, '&');
+};
 
 export const isTwitterOrX = (url: string): boolean => {
   if (!url) return false;
@@ -61,18 +94,39 @@ export const getTwitterStatusId = (url: string): string | null => {
   }
 };
 
-export const getTwitterHandle = (url: string): string | null => {
-  if (!url) return null;
+export const getCleanTwitterHandle = (url: string): string | null => {
+  if (!url || !isTwitterOrX(url)) return null;
   try {
     const parsed = new URL(url);
     const parts = parsed.pathname.split('/').filter(Boolean);
-    if (parts.length > 0 && !['home', 'explore', 'notifications', 'messages', 'i', 'hashtag', 'search'].includes(parts[0].toLowerCase())) {
-      return `@${parts[0]}`;
-    }
-    return null;
+    if (parts.length === 0) return null;
+    const raw = parts[0].replace(/^@/, '');
+    if (X_RESERVED_PATHS.has(raw.toLowerCase())) return null;
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(raw)) return null;
+    return raw;
   } catch {
     return null;
   }
+};
+
+export const getTwitterHandle = (url: string): string | null => {
+  const clean = getCleanTwitterHandle(url);
+  return clean ? `@${clean}` : null;
+};
+
+export const getTwitterAvatarUrl = (url: string): string | null => {
+  const clean = getCleanTwitterHandle(url);
+  return clean ? `https://unavatar.io/x/${encodeURIComponent(clean)}?fallback=false` : null;
+};
+
+export const isGenericXPlaceholder = (url: string | null | undefined): boolean => {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('default-og') ||
+    lower.includes('abs.twimg.com/x-web/assets/og/') ||
+    lower.includes('abs.twimg.com/favicons/')
+  );
 };
 
 export const isPixiv = (url: string): boolean => {
@@ -141,9 +195,8 @@ export const isGenericDlsitePlaceholder = (url: string | null | undefined): bool
 };
 
 export const upgradeInsecureThumbnailUrl = (url: string | null | undefined): string => {
-  if (!url) return '';
-  const trimmed = url.trim();
-  if (!trimmed.startsWith('http://')) return trimmed;
+  const trimmed = decodeUrlEntities(url);
+  if (!trimmed || !trimmed.startsWith('http://')) return trimmed;
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
@@ -249,7 +302,7 @@ export const getCardThumbnailCandidates = (
   const candidates: string[] = [];
   const seen = new Set<string>();
   const add = (u?: string | null) => {
-    const clean = (u || '').trim();
+    const clean = decodeUrlEntities(u);
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
     candidates.push(clean);
@@ -258,9 +311,12 @@ export const getCardThumbnailCandidates = (
   const upgradedThumb = upgradeInsecureThumbnailUrl(thumbnailUrl);
   const safeStoredThumb = getSafeImageUrl(upgradedThumb);
   const targetUrl = (itemUrl || '').trim();
+  const isXItem = isTwitterOrX(targetUrl);
+  const xAvatar = isXItem ? getTwitterAvatarUrl(targetUrl) : null;
   const isStoredWeak =
     !safeStoredThumb ||
     isGenericDlsitePlaceholder(safeStoredThumb) ||
+    (isXItem && isGenericXPlaceholder(safeStoredThumb)) ||
     (isMshotsUrl(safeStoredThumb) && isMshotsBlockedDomain(targetUrl));
 
   // 1. DLsite product pages: prefer real high-res img.dlsite.jp covers
@@ -269,34 +325,46 @@ export const getCardThumbnailCandidates = (
     dlsiteCovers.forEach(add);
   }
 
-  // 2. Stored thumbnail (unless it's a known broken mshots URL or DLsite logo)
+  // 2. X / Twitter with missing, blocked mshots, or generic default-og thumbnail:
+  //    try live unavatar profile picture first!
+  if (isXItem && isStoredWeak && xAvatar) {
+    add(xAvatar);
+  }
+
+  // 3. Stored thumbnail (already HTML-entity decoded & HTTPS-upgraded)
   if (safeStoredThumb && !isStoredWeak) {
     add(safeStoredThumb);
   }
 
-  // 3. DLsite covers as fallback even if a non-empty thumbnail was stored
+  // 4. DLsite covers as fallback even if a non-empty thumbnail was stored
   if (dlsiteCovers.length > 0) {
     dlsiteCovers.forEach(add);
   }
 
-  // 4. Pixiv artwork fallback: embed.pixiv.net works directly even without /api/pixiv-image
+  // 5. X / Twitter fallbacks (if stored profile_banner / card_img returns 404)
+  if (isXItem) {
+    if (xAvatar) add(xAvatar);
+    add(X_DEFAULT_OG_IMAGE);
+  }
+
+  // 6. Pixiv artwork fallback: embed.pixiv.net works directly even without /api/pixiv-image
   const pixivId = getPixivIllustId(targetUrl) || getPixivIllustId(upgradedThumb);
   if (pixivId) {
     add(`https://embed.pixiv.net/decorate.php?illust_id=${pixivId}`);
   }
 
-  // 5. YouTube direct thumbnail fallback
+  // 7. YouTube direct thumbnail fallback
   const ytMatch = targetUrl.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i);
   if (ytMatch && ytMatch[1]) {
     add(`https://img.youtube.com/vi/${ytMatch[1]}/hqdefault.jpg`);
   }
 
-  // 6. mshots ONLY for domains that don't return HTTP 403
+  // 8. mshots ONLY for domains that don't return HTTP 403
   if (targetUrl && targetUrl.startsWith('http') && !isMshotsBlockedDomain(targetUrl)) {
     add(`https://s0.wp.com/mshots/v1/${encodeURIComponent(targetUrl)}?w=800&h=450`);
   }
 
-  // 7. Keep the original stored thumbnail at the very end if we haven't tried it yet
+  // 9. Keep the original stored thumbnail at the very end if not a known broken mshots URL
   if (safeStoredThumb && !isGenericDlsitePlaceholder(safeStoredThumb) && !isMshotsUrl(safeStoredThumb)) {
     add(safeStoredThumb);
   }

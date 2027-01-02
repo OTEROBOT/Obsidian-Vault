@@ -30,6 +30,8 @@ import {
   isTwitterOrX,
   getCardThumbnailCandidates,
   getNhentaiGalleryId,
+  getTwitterStatusId,
+  isGenericXPlaceholder,
   isMshotsUrl,
 } from '../utils/mediaProxy';
 import { getSafeExternalUrl } from '../utils/urlParser';
@@ -210,35 +212,41 @@ const MediaCardComponent: React.FC<MediaCardProps> = ({
 
   const badge = getMediaTypeBadge();
   const nhentaiId = getNhentaiGalleryId(item.url);
+  const twitterStatusId = isTwitterOrX(item.url) ? getTwitterStatusId(item.url) : null;
   const needsNhentaiResolve = Boolean(
     nhentaiId && (!item.thumbnailUrl || isMshotsUrl(item.thumbnailUrl))
   );
-  const [resolvedNhentaiCovers, setResolvedNhentaiCovers] = useState<string[]>(() =>
-    nhentaiId ? nhentaiCoverCache.get(nhentaiId) || [] : []
+  const needsTweetResolve = Boolean(
+    twitterStatusId &&
+      (!item.thumbnailUrl || isMshotsUrl(item.thumbnailUrl) || isGenericXPlaceholder(item.thumbnailUrl))
+  );
+  const resolveCacheKey = nhentaiId || (twitterStatusId ? `x_status_${twitterStatusId}` : null);
+  const [resolvedRemoteCovers, setResolvedRemoteCovers] = useState<string[]>(() =>
+    resolveCacheKey ? nhentaiCoverCache.get(resolveCacheKey) || [] : []
   );
 
   useEffect(() => {
-    if (!needsNhentaiResolve || !nhentaiId) return;
-    if (resolvedNhentaiCovers.length > 0) return;
+    if ((!needsNhentaiResolve && !needsTweetResolve) || !resolveCacheKey) return;
+    if (resolvedRemoteCovers.length > 0) return;
     let active = true;
-    fetchNhentaiCoverCandidates(item.url, nhentaiId).then((imgs) => {
-      if (active && imgs.length > 0) setResolvedNhentaiCovers(imgs);
+    fetchNhentaiCoverCandidates(item.url, resolveCacheKey).then((imgs) => {
+      if (active && imgs.length > 0) setResolvedRemoteCovers(imgs);
     });
     return () => {
       active = false;
     };
-  }, [needsNhentaiResolve, nhentaiId, item.url, resolvedNhentaiCovers.length]);
+  }, [needsNhentaiResolve, needsTweetResolve, resolveCacheKey, item.url, resolvedRemoteCovers.length]);
 
   const thumbnailCandidates = useMemo(() => {
     const base = getCardThumbnailCandidates(item.url, item.thumbnailUrl);
-    if (resolvedNhentaiCovers.length > 0) {
+    if (resolvedRemoteCovers.length > 0) {
       const merged = Array.from(
-        new Set([...resolvedNhentaiCovers, base.primary, ...base.fallbacks].filter(Boolean))
+        new Set([...resolvedRemoteCovers, base.primary, ...base.fallbacks].filter(Boolean))
       );
       return { primary: merged[0] || '', fallbacks: merged.slice(1) };
     }
     return base;
-  }, [item.url, item.thumbnailUrl, resolvedNhentaiCovers]);
+  }, [item.url, item.thumbnailUrl, resolvedRemoteCovers]);
 
   return (
     <div

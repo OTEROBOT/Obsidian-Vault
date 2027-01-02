@@ -5,7 +5,9 @@
  */
 
 import {
+  decodeUrlEntities,
   getDlsiteCoverCandidates,
+  getTwitterAvatarUrl,
   isGenericDlsitePlaceholder,
   isMshotsBlockedDomain,
   upgradeInsecureThumbnailUrl,
@@ -77,7 +79,7 @@ export function extractImagesFromHtml(html: string, baseUrl: string): string[] {
   const addImage = (rawSrc: string | null | undefined, priority = false) => {
     if (!rawSrc) return;
     try {
-      let resolved = rawSrc.trim();
+      let resolved = decodeUrlEntities(rawSrc);
       if (!resolved.startsWith('http://') && !resolved.startsWith('https://')) {
         resolved = new URL(resolved, baseUrl).toString();
       }
@@ -297,17 +299,22 @@ export async function scrapePageMetadata(targetUrl: string): Promise<ScrapedResu
     return result;
   }
 
-  // Engine D: DLsite CDN or Live Web Snapshot (only if not blocked by mshots)
+  // Engine D: DLsite CDN, X avatar, or Live Web Snapshot (only if not blocked by mshots)
   const hostname = new URL(cleanUrl).hostname;
   const dlsiteCovers = cleanUrl.includes('dlsite.com') ? getDlsiteCoverCandidates(cleanUrl) : [];
+  const xAvatar = getTwitterAvatarUrl(cleanUrl);
   const webSnapshot = dlsiteCovers.length > 0
     ? dlsiteCovers[0]
-    : (isMshotsBlockedDomain(cleanUrl)
-        ? ''
-        : `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`);
+    : (xAvatar
+        ? xAvatar
+        : (isMshotsBlockedDomain(cleanUrl)
+            ? ''
+            : `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanUrl)}?w=800&h=450`));
   const fallbackCandidates = dlsiteCovers.length > 0
     ? dlsiteCovers
-    : (webSnapshot ? [webSnapshot] : []);
+    : (xAvatar
+        ? [xAvatar, 'https://abs.twimg.com/x-web/assets/og/default-og.a2e144f0cf66.jpg']
+        : (webSnapshot ? [webSnapshot] : []));
   const fallbackResult: ScrapedResult = {
     title: hostname,
     description: '',

@@ -4,7 +4,7 @@
  * instantly from URL structure even when third-party servers block scraping.
  */
 
-import { getDlsiteCoverCandidates, isMshotsBlockedDomain } from './mediaProxy';
+import { getDlsiteCoverCandidates, getTwitterAvatarUrl, isMshotsBlockedDomain } from './mediaProxy';
 
 export interface ParsedUrlMetadata {
   title: string;
@@ -238,6 +238,7 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
 
   // 5. X / Twitter
   if (hostname.includes('twitter.com') || hostname.includes('x.com')) {
+    const xAvatar = getTwitterAvatarUrl(cleanUrl) || 'https://abs.twimg.com/x-web/assets/og/default-og.a2e144f0cf66.jpg';
     const statusMatch = pathname.match(/\/([^/]+)\/status\/(\d+)/i);
     if (statusMatch) {
       const user = statusMatch[1];
@@ -246,20 +247,20 @@ export function parseUrlSemantics(rawUrl: string): ParsedUrlMetadata {
         description: `Social media post on X (formerly Twitter) by @${user}`,
         suggestedCategorySlug: 'x',
         suggestedTags: ['X', 'Social'],
-        fallbackImage: webSnapshot,
+        fallbackImage: xAvatar,
         mediaType: 'web',
         siteName: 'X (Twitter)',
       };
     }
-    const profileMatch = pathname.match(/^\/([^/?#]+)$/i);
-    if (profileMatch && !['home', 'explore', 'notifications', 'messages'].includes(profileMatch[1].toLowerCase())) {
+    const profileMatch = pathname.match(/^\/([^/?#]+)/i);
+    if (profileMatch && !['home', 'explore', 'notifications', 'messages', 'i', 'hashtag', 'search'].includes(profileMatch[1].toLowerCase())) {
       const user = profileMatch[1];
       return {
         title: `@${user} on X`,
         description: `Profile and updates for @${user} on X`,
         suggestedCategorySlug: 'x',
         suggestedTags: ['X', 'Social'],
-        fallbackImage: webSnapshot,
+        fallbackImage: xAvatar,
         mediaType: 'web',
         siteName: 'X (Twitter)',
       };

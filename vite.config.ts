@@ -45,7 +45,8 @@ function isAllowedPixivHost(hostname: string): boolean {
 
 function toSafeHttpUrl(raw: string, baseUrl?: string): string | null {
   try {
-    const resolved = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
+    const cleaned = raw.trim().replace(/&amp;/gi, '&').replace(/&#38;/g, '&').replace(/&#x26;/gi, '&');
+    const resolved = baseUrl ? new URL(cleaned, baseUrl) : new URL(cleaned);
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
       return null;
     }
@@ -659,33 +660,151 @@ function openGraphScraperPlugin(): Plugin {
               }
             }
 
-            // Twitter / X Status Shortcut
-            if (ALLOWED_TWITTER_HOSTS.has(lowerHost) && cleanTargetUrl.includes('/status/')) {
-              try {
-                const oembedApi = `https://publish.x.com/oembed?url=${encodeURIComponent(cleanTargetUrl)}&theme=dark&omit_script=true`;
-                const oembedRes = await fetch(oembedApi, {
-                  headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                    'Accept': 'application/json',
-                  },
-                });
-                if (oembedRes.ok) {
-                  const oData = await oembedRes.json();
-                  const snapshot = `https://s0.wp.com/mshots/v1/${encodeURIComponent(cleanTargetUrl)}?w=800&h=450`;
-                  res.setHeader('Content-Type', 'application/json');
-                  res.statusCode = 200;
-                  res.end(JSON.stringify({
-                    title: `Post by @${oData.author_name || 'user'} on X`,
-                    description: oData.html ? oData.html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 200).trim() : 'Live interactive post on X',
-                    image: snapshot,
-                    candidateImages: [snapshot],
-                    siteName: 'X (Twitter)',
-                    favicon: 'https://abs.twimg.com/favicons/twitter.3.ico',
-                    mediaType: 'web',
-                  }));
-                  return;
+            // Twitter / X Status & Profile Shortcut
+            if (ALLOWED_TWITTER_HOSTS.has(lowerHost)) {
+              const X_RESERVED = new Set([
+                'home', 'explore', 'notifications', 'messages', 'i', 'hashtag',
+                'search', 'intent', 'settings', 'compose', 'login', 'signup', 'share', 'tos', 'privacy',
+              ]);
+              const DEFAULT_X_OG = 'https://abs.twimg.com/x-web/assets/og/default-og.a2e144f0cf66.jpg';
+              const statusMatch = parsedTarget.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,25})/i);
+
+              if (statusMatch) {
+                const handle = statusMatch[1];
+                const statusId = statusMatch[2];
+                const unavatarUrl = `https://unavatar.io/x/${encodeURIComponent(handle)}?fallback=false`;
+                const candidateImages: string[] = [];
+                const addImg = (u?: string | null) => {
+                  const safe = u ? toSafeHttpUrl(u) : null;
+                  if (safe && !candidateImages.includes(safe)) candidateImages.push(safe);
+                };
+                let title = `Post by @${handle} on X`;
+                let description = `Post on X by @${handle}`;
+
+                try {
+                  const vxCtrl = new AbortController();
+                  const vxTimer = setTimeout(() => vxCtrl.abort(), 4500);
+                  const vxRes = await fetch(`https://api.vxtwitter.com/${handle}/status/${statusId}`, {
+                    signal: vxCtrl.signal,
+                    headers: { 'User-Agent': 'ObsidianVault/1.0', 'Accept': 'application/json' },
+                  });
+                  clearTimeout(vxTimer);
+                  if (vxRes.ok) {
+                    const vx: any = await vxRes.json();
+                    if (vx?.user_name || vx?.user_screen_name) {
+                      title = `${vx.user_name || handle} (@${vx.user_screen_name || handle}) on X`;
+                    }
+                    if (typeof vx?.text === 'string' && vx.text.trim()) description = vx.text.trim().slice(0, 280);
+                    if (Array.isArray(vx?.media_extended)) {
+                      for (const m of vx.media_extended) {
+                        if (m?.type === 'image' && m?.url) addImg(m.url);
+                        if (m?.thumbnail_url) addImg(m.thumbnail_url);
+                      }
+                    }
+                    if (Array.isArray(vx?.mediaURLs)) {
+                      for (const u of vx.mediaURLs) {
+                        if (typeof u === 'string' && /\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(u)) addImg(u);
+                      }
+                    }
+                    if (vx?.user_profile_image_url) {
+                      addImg(String(vx.user_profile_image_url).replace(/_normal(\.[a-z0-9]+)$/i, '_400x400$1'));
+                      addImg(String(vx.user_profile_image_url));
+                    }
+                  }
+                } catch {}
+
+                if (candidateImages.length === 0) {
+                  try {
+                    const fxCtrl = new AbortController();
+                    const fxTimer = setTimeout(() => fxCtrl.abort(), 4500);
+                    const fxRes = await fetch(`https://api.fxtwitter.com/${handle}/status/${statusId}`, {
+                      signal: fxCtrl.signal,
+                      headers: { 'User-Agent': 'ObsidianVault/1.0', 'Accept': 'application/json' },
+                    });
+                    clearTimeout(fxTimer);
+                    if (fxRes.ok) {
+                      const fx: any = await fxRes.json();
+                      const tw = fx?.tweet;
+                      if (tw?.author?.name) title = `${tw.author.name} (@${tw.author.screen_name || handle}) on X`;
+                      if (typeof tw?.text === 'string' && tw.text.trim()) description = tw.text.trim().slice(0, 280);
+                      if (Array.isArray(tw?.media?.photos)) {
+                        for (const p of tw.media.photos) if (p?.url) addImg(p.url);
+                      }
+                      if (Array.isArray(tw?.media?.videos)) {
+                        for (const v of tw.media.videos) if (v?.thumbnail_url) addImg(v.thumbnail_url);
+                      }
+                      if (tw?.author?.avatar_url) {
+                        addImg(String(tw.author.avatar_url).replace(/_normal(\.[a-z0-9]+)$/i, '_400x400$1'));
+                      }
+                    }
+                  } catch {}
                 }
-              } catch {}
+
+                addImg(unavatarUrl);
+                addImg(DEFAULT_X_OG);
+
+                res.setHeader('Content-Type', 'application/json');
+                res.statusCode = 200;
+                res.end(JSON.stringify({
+                  title,
+                  description,
+                  image: candidateImages[0] || DEFAULT_X_OG,
+                  candidateImages,
+                  siteName: 'X (Twitter)',
+                  favicon: 'https://abs.twimg.com/favicons/twitter.3.ico',
+                  mediaType: 'web',
+                }));
+                return;
+              }
+
+              const parts = parsedTarget.pathname.split('/').filter(Boolean);
+              const rawHandle = parts[0]?.replace(/^@/, '') || '';
+              if (rawHandle && !X_RESERVED.has(rawHandle.toLowerCase()) && /^[A-Za-z0-9_]{1,15}$/.test(rawHandle)) {
+                const unavatarUrl = `https://unavatar.io/x/${encodeURIComponent(rawHandle)}?fallback=false`;
+                const candidateImages: string[] = [];
+                const addImg = (u?: string | null) => {
+                  const safe = u ? toSafeHttpUrl(u) : null;
+                  if (safe && !candidateImages.includes(safe)) candidateImages.push(safe);
+                };
+                let title = `@${rawHandle} on X`;
+                let description = `Profile and media archive for @${rawHandle} on X`;
+
+                try {
+                  const pCtrl = new AbortController();
+                  const pTimer = setTimeout(() => pCtrl.abort(), 3000);
+                  const pRes = await fetch(`https://x.com/${rawHandle}`, {
+                    signal: pCtrl.signal,
+                    headers: { 'User-Agent': 'Twitterbot/1.0', 'Accept': 'text/html' },
+                  });
+                  clearTimeout(pTimer);
+                  if (pRes.ok) {
+                    const htmlText = (await pRes.text()).slice(0, 250_000);
+                    const ogTitle = htmlText.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']*)["']/i);
+                    const ogDesc = htmlText.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']*)["']/i);
+                    const ogImg = htmlText.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']*)["']/i);
+                    if (ogTitle?.[1]?.trim()) title = ogTitle[1].trim();
+                    if (ogDesc?.[1]?.trim()) description = ogDesc[1].trim();
+                    const foundImg = ogImg?.[1]?.trim() || '';
+                    if (foundImg && !foundImg.toLowerCase().includes('default-og')) addImg(foundImg);
+                  }
+                } catch {}
+
+                addImg(unavatarUrl);
+                addImg(DEFAULT_X_OG);
+
+                res.setHeader('Content-Type', 'application/json');
+                res.statusCode = 200;
+                res.end(JSON.stringify({
+                  title,
+                  description,
+                  image: candidateImages[0] || unavatarUrl,
+                  candidateImages,
+                  siteName: 'X (Twitter)',
+                  favicon: 'https://abs.twimg.com/favicons/twitter.3.ico',
+                  mediaType: 'web',
+                }));
+                return;
+              }
             }
 
             // nhentai API v2 Shortcut
@@ -748,7 +867,7 @@ function openGraphScraperPlugin(): Plugin {
               'nhentai.net', 'dlsite.com', 'dlsite.jp', 'e-hentai.org', 'exhentai.org',
               'kanav.ad', 'hanime1.me', 'neko-hentai.net', 'rule34video.com', 'pengi.co',
               'civitai.com', 'ntrnaja.com', 'pixiv.net', 'fantia.jp', 'fanbox.cc',
-              'ci-en.jp', 'dmm.co.jp', 'fanza.co.jp', 'hentaithai.net',
+              'ci-en.jp', 'dmm.co.jp', 'fanza.co.jp', 'hentaithai.net', 'x.com', 'twitter.com',
             ];
             const bareHost = lowerHost.replace(/^www\./, '');
             const canUseMshots = !mshotsBlocked.some((d) => bareHost === d || bareHost.endsWith(`.${d}`));

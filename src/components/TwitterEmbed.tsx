@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ExternalLink, Copy, Check, Loader2, AlertCircle, RefreshCw, Sparkles } from 'lucide-react';
-import { getTwitterHandle } from '../utils/mediaProxy';
+import { getTwitterHandle, getCardThumbnailCandidates } from '../utils/mediaProxy';
 import { getSafeExternalUrl } from '../utils/urlParser';
+import { OptimizedImage } from './OptimizedImage';
 
 const ALLOWED_OEMBED_HOSTS = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com', 't.co']);
 
@@ -170,26 +171,6 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
   }, [isPost, oembedData]);
 
   useEffect(() => {
-    if (!isPost || !oembedData?.html || !containerRef.current) return;
-    const container = containerRef.current;
-    container.textContent = '';
-    const safeQuote = buildSafeTweetBlockquote(oembedData.html);
-    if (!safeQuote) return;
-    container.appendChild(safeQuote);
-
-    let cancelled = false;
-    loadTwitterSDK().then((twttr) => {
-      if (!cancelled && twttr && twttr.widgets && containerRef.current) {
-        twttr.widgets.load(containerRef.current);
-        setWidgetReady(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isPost, oembedData]);
-
-  useEffect(() => {
     if (isPost) {
       fetchOEmbed();
     } else {
@@ -275,17 +256,22 @@ export const TwitterEmbed: React.FC<TwitterEmbedProps> = ({
         {/* Fallback / Error State / Profile Card */}
         {(!isPost || error) && !isLoading && (
           <div className="flex flex-col md:flex-row gap-5 items-start">
-            {thumbnailUrl && (
-              <div className="relative w-full md:w-64 aspect-video rounded-xl overflow-hidden bg-zinc-900 border border-white/10 shrink-0 shadow-lg">
-                <img
-                  src={thumbnailUrl}
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            )}
+            {(() => {
+              const thumb = getCardThumbnailCandidates(url, thumbnailUrl);
+              if (!thumb.primary) return null;
+              return (
+                <div className="relative w-full md:w-64 aspect-video rounded-xl overflow-hidden bg-zinc-900 border border-white/10 shrink-0 shadow-lg">
+                  <OptimizedImage
+                    src={thumb.primary}
+                    fallbackSrcs={thumb.fallbacks}
+                    alt={title || handle || 'X Profile'}
+                    containerClassName="w-full h-full"
+                    objectFit="cover"
+                    className="w-full h-full"
+                  />
+                </div>
+              );
+            })()}
             <div className="flex-1 space-y-2.5 min-w-0">
               <h3 className="text-lg sm:text-xl font-bold text-white leading-snug">
                 {title || (handle ? `Profile of ${handle}` : 'X Content')}
